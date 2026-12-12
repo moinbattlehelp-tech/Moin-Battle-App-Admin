@@ -1,0 +1,6 @@
+{
+  "name": "MOIN BATTLE ADMIN",
+  "description": "Professional Esports Tournament Administration Panel for MOIN BATTLE Free Fire Tournaments with real-time analytics, user management, and financial ledgers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

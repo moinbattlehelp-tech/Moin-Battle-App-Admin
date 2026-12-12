@@ -1,0 +1,1057 @@
+{
+  "entities": {
+    "User": {
+      "title": "User Profile",
+      "description": "User account in MOIN BATTLE platform",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "fullName": { "type": "string", "maxLength": 100 },
+        "email": { "type": "string", "format": "email" },
+        "freeFireName": { "type": "string", "maxLength": 50 },
+        "freeFireUid": { "type": "string", "maxLength": 20 },
+        "accountStatus": { "type": "string", "enum": ["active", "blocked", "suspended"] },
+        "kycStatus": { "type": "string", "enum": ["not_submitted", "pending", "verified", "rejected"] },
+        "totalMatches": { "type": "number" },
+        "blockReason": { "type": "string", "maxLength": 250 },
+        "blockedAt": { "type": "string" },
+        "blockedBy": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["uid", "email", "accountStatus", "kycStatus"]
+    },
+    "Admin": {
+      "title": "Admin Account",
+      "description": "Staff and administrative accounts with RBAC",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "name": { "type": "string", "maxLength": 100 },
+        "role": { "type": "string", "enum": ["admin", "super_admin", "tournament_manager", "finance_manager", "support_manager", "kyc_reviewer", "prize_manager", "custom_staff", "staff"] },
+        "permissions": { "type": "array" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["uid", "email", "role"]
+    },
+    "AdminUser": {
+      "title": "Admin User Account",
+      "description": "Primary administrator account with verified permissions and active status",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "name": { "type": "string", "maxLength": 100 },
+        "role": { "type": "string", "enum": ["admin", "super_admin", "tournament_manager", "finance_manager", "support_manager", "kyc_reviewer", "prize_manager", "custom_staff", "staff"] },
+        "active": { "type": "boolean" },
+        "permissions": { "type": "array" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["uid", "email", "role", "active"]
+    },
+    "Tournament": {
+      "title": "Tournament",
+      "description": "Esports Free Fire tournament match",
+      "type": "object",
+      "properties": {
+        "tournamentName": { "type": "string", "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "posterUrl": { "type": "string" },
+        "gameName": { "type": "string", "maxLength": 50 },
+        "tournamentType": { "type": "string", "enum": ["Solo", "Duo", "Squad", "1v1", "Clash Squad", "Custom Match"] },
+        "mapName": { "type": "string", "maxLength": 50 },
+        "matchDate": { "type": "string" },
+        "matchTime": { "type": "string" },
+        "registrationDeadline": { "type": "string" },
+        "entryFee": { "type": "number" },
+        "prizePool": { "type": "number" },
+        "perKillReward": { "type": "number" },
+        "totalSlots": { "type": "number" },
+        "registeredCount": { "type": "number" },
+        "tournamentStatus": { "type": "string", "enum": ["Draft", "Upcoming", "Registration Open", "Full", "Live", "Completed", "Cancelled"] },
+        "matchRules": { "type": "string", "maxLength": 2000 },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["tournamentName", "tournamentType", "entryFee", "prizePool", "tournamentStatus", "totalSlots"]
+    },
+    "TournamentRoom": {
+      "title": "Tournament Room Details",
+      "description": "Private room credentials released only to joined players",
+      "type": "object",
+      "properties": {
+        "tournamentId": { "type": "string" },
+        "roomId": { "type": "string", "maxLength": 50 },
+        "roomPassword": { "type": "string", "maxLength": 50 },
+        "releaseDateTime": { "type": "string" },
+        "matchStartTime": { "type": "string" },
+        "isReleased": { "type": "boolean" },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["tournamentId", "roomId", "roomPassword"]
+    },
+    "Registration": {
+      "title": "Tournament Registration",
+      "description": "Player slot registration for a tournament",
+      "type": "object",
+      "properties": {
+        "tournamentId": { "type": "string" },
+        "userId": { "type": "string" },
+        "playerName": { "type": "string", "maxLength": 50 },
+        "freeFireUid": { "type": "string", "maxLength": 30 },
+        "teamName": { "type": "string", "maxLength": 50 },
+        "slotNumber": { "type": "number" },
+        "entryFeePaid": { "type": "number" },
+        "paymentReference": { "type": "string" },
+        "status": { "type": "string", "enum": ["confirmed", "cancelled", "refunded"] },
+        "registeredAt": { "type": "string" }
+      },
+      "required": ["tournamentId", "userId", "freeFireUid", "status"]
+    },
+    "Wallet": {
+      "title": "User Wallet",
+      "description": "Three-tier wallet for user funds",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "mainBalance": { "type": "number" },
+        "bonusBalance": { "type": "number" },
+        "winningBalance": { "type": "number" },
+        "totalDeposits": { "type": "number" },
+        "totalWithdrawals": { "type": "number" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["userId", "mainBalance", "bonusBalance", "winningBalance"]
+    },
+    "Transaction": {
+      "title": "Ledger Transaction",
+      "description": "Immutable balance transaction record",
+      "type": "object",
+      "properties": {
+        "transactionId": { "type": "string" },
+        "userId": { "type": "string" },
+        "amount": { "type": "number" },
+        "walletType": { "type": "string", "enum": ["main", "bonus", "winning"] },
+        "transactionType": { "type": "string", "enum": ["Deposit", "Entry Fee", "Prize Reward", "Kill Reward", "Referral Bonus", "Withdrawal Reserve", "Withdrawal Payment", "Withdrawal Refund", "Deposit Refund", "Admin Adjustment"] },
+        "previousBalance": { "type": "number" },
+        "newBalance": { "type": "number" },
+        "status": { "type": "string", "enum": ["successful", "pending", "failed", "reversed"] },
+        "reference": { "type": "string", "maxLength": 150 },
+        "relatedId": { "type": "string" },
+        "createdBy": { "type": "string" },
+        "timestamp": { "type": "string" }
+      },
+      "required": ["transactionId", "userId", "amount", "walletType", "transactionType", "status"]
+    },
+    "PaymentOrder": {
+      "title": "Historical Payment Order",
+      "description": "Historical payment records preserved read-only for accounting audits",
+      "type": "object",
+      "properties": {
+        "internalTxnId": { "type": "string" },
+        "userId": { "type": "string" },
+        "userName": { "type": "string" },
+        "freeFireName": { "type": "string" },
+        "freeFireUid": { "type": "string" },
+        "provider": { "type": "string" },
+        "orderId": { "type": "string", "maxLength": 100 },
+        "paymentId": { "type": "string", "maxLength": 120 },
+        "providerReferenceId": { "type": "string", "maxLength": 120 },
+        "amount": { "type": "number" },
+        "currency": { "type": "string" },
+        "paymentMethod": { "type": "string" },
+        "status": { "type": "string", "enum": ["created", "authorized", "captured", "failed", "refunded"] },
+        "orderStatus": { "type": "string", "enum": ["PENDING", "SUCCESS", "FAILED", "CANCELLED"] },
+        "creditedToWallet": { "type": "boolean" },
+        "failureReason": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "verifiedAt": { "type": "string" }
+      },
+      "required": ["internalTxnId", "userId", "orderId", "amount", "status"]
+    },
+    "DepositRequest": {
+      "title": "Manual UPI Deposit Request",
+      "description": "Manual UPI deposit request with UTR and screenshot verification",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string" },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "freeFireName": { "type": "string" },
+        "freeFireUid": { "type": "string" },
+        "amount": { "type": "number" },
+        "utrNumber": { "type": "string", "maxLength": 50 },
+        "screenshotUrl": { "type": "string" },
+        "paymentMethod": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "approvalStatus": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED"] },
+        "balanceCredited": { "type": "boolean" },
+        "approvedBy": { "type": "string" },
+        "approvedAt": { "type": "string" },
+        "creditedAt": { "type": "string" },
+        "processedBy": { "type": "string" },
+        "rejectionReason": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["requestId", "userId", "amount", "utrNumber", "status"]
+    },
+    "WithdrawalRequest": {
+      "title": "Withdrawal Request",
+      "description": "Payout requests from winning balance",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string" },
+        "userId": { "type": "string" },
+        "amount": { "type": "number" },
+        "upiId": { "type": "string", "maxLength": 100 },
+        "accountHolderName": { "type": "string", "maxLength": 100 },
+        "bankAccountNumber": { "type": "string", "maxLength": 50 },
+        "bankIfsc": { "type": "string", "maxLength": 20 },
+        "kycVerified": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["pending", "processing", "approved", "paid", "rejected"] },
+        "paymentReference": { "type": "string", "maxLength": 100 },
+        "rejectionReason": { "type": "string", "maxLength": 200 },
+        "reviewedBy": { "type": "string" },
+        "reviewedAt": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["requestId", "userId", "amount", "upiId", "status"]
+    },
+    "KycSubmission": {
+      "title": "KYC Verification",
+      "description": "User identity document verification",
+      "type": "object",
+      "properties": {
+        "submissionId": { "type": "string" },
+        "userId": { "type": "string" },
+        "legalName": { "type": "string", "maxLength": 100 },
+        "dateOfBirth": { "type": "string" },
+        "idProofType": { "type": "string", "enum": ["Aadhaar", "PAN Card", "Driving License", "Passport"] },
+        "idProofNumber": { "type": "string", "maxLength": 50 },
+        "documentUrl": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "verified", "rejected"] },
+        "rejectionReason": { "type": "string", "maxLength": 200 },
+        "reviewedBy": { "type": "string" },
+        "reviewedAt": { "type": "string" },
+        "submittedAt": { "type": "string" }
+      },
+      "required": ["submissionId", "userId", "legalName", "idProofType", "status"]
+    },
+    "TournamentResult": {
+      "title": "Tournament Result & Kill Proof",
+      "description": "Match result submission and prize validation",
+      "type": "object",
+      "properties": {
+        "resultId": { "type": "string" },
+        "tournamentId": { "type": "string" },
+        "userId": { "type": "string" },
+        "playerName": { "type": "string" },
+        "freeFireUid": { "type": "string" },
+        "submittedKills": { "type": "number" },
+        "verifiedKills": { "type": "number" },
+        "rank": { "type": "number" },
+        "screenshotUrl": { "type": "string" },
+        "rankReward": { "type": "number" },
+        "killReward": { "type": "number" },
+        "totalReward": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "reviewNotes": { "type": "string", "maxLength": 250 },
+        "payoutProcessed": { "type": "boolean" },
+        "reviewedBy": { "type": "string" },
+        "reviewedAt": { "type": "string" },
+        "submittedAt": { "type": "string" }
+      },
+      "required": ["resultId", "tournamentId", "userId", "submittedKills", "status"]
+    },
+    "Referral": {
+      "title": "Referral Record",
+      "description": "Track referral bonus qualification",
+      "type": "object",
+      "properties": {
+        "referralId": { "type": "string" },
+        "referrerUserId": { "type": "string" },
+        "referredUserId": { "type": "string" },
+        "referralCode": { "type": "string", "maxLength": 20 },
+        "bonusAmount": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "qualified", "rewarded"] },
+        "createdAt": { "type": "string" },
+        "rewardedAt": { "type": "string" }
+      },
+      "required": ["referralId", "referrerUserId", "referredUserId", "status"]
+    },
+    "LeaderboardEntry": {
+      "title": "Esports Leaderboard",
+      "description": "Verified rankings and stats",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "playerName": { "type": "string" },
+        "freeFireUid": { "type": "string" },
+        "rank": { "type": "number" },
+        "totalMatches": { "type": "number" },
+        "totalWins": { "type": "number" },
+        "totalKills": { "type": "number" },
+        "totalEarnings": { "type": "number" },
+        "period": { "type": "string", "enum": ["all_time", "monthly", "weekly"] },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["userId", "playerName", "rank", "totalMatches", "totalWins"]
+    },
+    "Announcement": {
+      "title": "Notification Announcement",
+      "description": "System-wide, user-specific, and tournament announcements synchronized with in-app notifications",
+      "type": "object",
+      "properties": {
+        "announcementId": { "type": "string" },
+        "title": { "type": "string", "maxLength": 150 },
+        "message": { "type": "string", "maxLength": 2000 },
+        "type": { "type": "string", "enum": ["broadcast", "general", "tournament", "maintenance", "reward"] },
+        "priority": { "type": "string", "enum": ["normal", "high", "urgent"] },
+        "target": { "type": "string", "enum": ["all", "specific_user", "match_players"] },
+        "targetUserId": { "type": "string" },
+        "targetUserName": { "type": "string" },
+        "targetTournamentId": { "type": "string" },
+        "targetTournamentName": { "type": "string" },
+        "status": { "type": "string", "enum": ["draft", "published", "archived"] },
+        "isPublished": { "type": "boolean" },
+        "isActive": { "type": "boolean" },
+        "scheduledAt": { "type": "string" },
+        "publishedAt": { "type": "string" },
+        "expiresAt": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "createdBy": { "type": "string" }
+      },
+      "required": ["title", "message", "type", "target", "isPublished", "isActive", "status"]
+    },
+    "AppSettings": {
+      "title": "Platform Settings",
+      "description": "Global application configuration",
+      "type": "object",
+      "properties": {
+        "appName": { "type": "string", "maxLength": 50 },
+        "logoUrl": { "type": "string" },
+        "primaryColor": { "type": "string" },
+        "secondaryColor": { "type": "string" },
+        "minDeposit": { "type": "number" },
+        "minWithdrawal": { "type": "number" },
+        "referralBonus": { "type": "number" },
+        "supportEmail": { "type": "string", "format": "email" },
+        "supportTelegram": { "type": "string" },
+        "supportInstagram": { "type": "string" },
+        "appVersion": { "type": "string" },
+        "maintenanceMode": { "type": "boolean" },
+        "activePaymentGateway": { "type": "string", "enum": ["manual_upi", "none"] },
+        "enableManualDeposit": { "type": "boolean" },
+        "manualUpiEnabled": { "type": "boolean" },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["appName", "minDeposit", "minWithdrawal", "maintenanceMode"]
+    },
+    "SupportTicket": {
+      "title": "Support Ticket",
+      "description": "Customer support requests",
+      "type": "object",
+      "properties": {
+        "ticketId": { "type": "string" },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "subject": { "type": "string", "maxLength": 120 },
+        "category": { "type": "string", "enum": ["Deposit Issue", "Withdrawal Issue", "Match Issue", "Account Issue", "KYC Issue", "Other"] },
+        "message": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["open", "in_progress", "resolved", "closed"] },
+        "replies": { "type": "array" },
+        "assignedTo": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["ticketId", "userId", "subject", "category", "message", "status"]
+    },
+    "AuditLog": {
+      "title": "Audit Log",
+      "description": "Immutable security records of administrative operations",
+      "type": "object",
+      "properties": {
+        "auditId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "adminEmail": { "type": "string" },
+        "actionType": { "type": "string" },
+        "targetRecordId": { "type": "string" },
+        "targetCollection": { "type": "string" },
+        "previousValues": { "type": "object" },
+        "updatedValues": { "type": "object" },
+        "reason": { "type": "string", "maxLength": 250 },
+        "timestamp": { "type": "string" }
+      },
+      "required": ["auditId", "adminUid", "adminEmail", "actionType", "targetRecordId", "timestamp"]
+    },
+    "AppContent": {
+      "title": "Dynamic App Content",
+      "description": "Support & Guidelines and Legal & Policies content documents",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 150 },
+        "section": { "type": "string", "enum": ["support", "legal"] },
+        "description": { "type": "string", "maxLength": 300 },
+        "icon": { "type": "string", "maxLength": 50 },
+        "contentType": { "type": "string", "enum": ["rich_text", "external_link", "internal_page", "contact"] },
+        "content": { "type": "string", "maxLength": 50000 },
+        "externalUrl": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["published", "draft", "hidden"] },
+        "displayOrder": { "type": "number" },
+        "openIn": { "type": "string", "enum": ["app_screen", "browser", "external_link"] },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "lastUpdatedByAdmin": { "type": "string" }
+      },
+      "required": ["title", "section", "status", "displayOrder"]
+    },
+    "SocialTask": {
+      "title": "Social Media Follow & Earn Task",
+      "description": "Admin configurable social media tasks and links",
+      "type": "object",
+      "properties": {
+        "platform": { "type": "string", "enum": ["Instagram", "YouTube", "Telegram", "Facebook", "X", "Discord", "Other"] },
+        "name": { "type": "string", "maxLength": 100 },
+        "link": { "type": "string", "maxLength": 500 },
+        "actionType": { "type": "string", "enum": ["Follow", "Subscribe", "Join", "Like", "Watch"] },
+        "rewardAmount": { "type": "number" },
+        "description": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "displayOrder": { "type": "number" },
+        "totalClaims": { "type": "number" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["platform", "name", "link", "actionType", "rewardAmount", "status"]
+    },
+    "SocialClaim": {
+      "title": "Social Media Task Claim",
+      "description": "User completion claims for social media tasks",
+      "type": "object",
+      "properties": {
+        "taskId": { "type": "string" },
+        "taskName": { "type": "string" },
+        "userId": { "type": "string" },
+        "userName": { "type": "string" },
+        "platform": { "type": "string" },
+        "rewardAmount": { "type": "number" },
+        "claimStatus": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "verificationStatus": { "type": "string", "enum": ["auto_verified", "manual_pending", "approved", "rejected"] },
+        "proofUrl": { "type": "string" },
+        "rejectionReason": { "type": "string" },
+        "claimedAt": { "type": "string" },
+        "verifiedAt": { "type": "string" }
+      },
+      "required": ["taskId", "userId", "platform", "rewardAmount", "claimStatus"]
+    },
+    "SupportItem": {
+      "title": "Customer Support & Help Item",
+      "description": "Dynamic customer support options (Live Chat, WhatsApp, Email, Tickets)",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 300 },
+        "icon": { "type": "string", "maxLength": 50 },
+        "buttonText": { "type": "string", "maxLength": 50 },
+        "actionType": { "type": "string", "enum": ["chat", "ticket", "whatsapp", "email", "url", "internal"] },
+        "actionValue": { "type": "string", "maxLength": 500 },
+        "enabled": { "type": "boolean" },
+        "displayOrder": { "type": "number" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["title", "description", "actionType", "enabled", "displayOrder"]
+    },
+    "SocialChannel": {
+      "title": "Official Social Channel",
+      "description": "Official community and social media channels (Telegram, YouTube, Instagram)",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 300 },
+        "platform": { "type": "string", "enum": ["telegram", "youtube", "instagram", "discord", "whatsapp", "facebook", "twitter", "custom"] },
+        "icon": { "type": "string", "maxLength": 50 },
+        "buttonText": { "type": "string", "maxLength": 50 },
+        "url": { "type": "string", "maxLength": 500 },
+        "enabled": { "type": "boolean" },
+        "displayOrder": { "type": "number" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["name", "platform", "url", "buttonText", "enabled", "displayOrder"]
+    },
+    "LegalPolicy": {
+      "title": "Legal & Policy Document",
+      "description": "Dynamic legal rules, fair play, terms, and refund policies with rich markdown content",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 300 },
+        "icon": { "type": "string", "maxLength": 50 },
+        "content": { "type": "string", "maxLength": 100000 },
+        "enabled": { "type": "boolean" },
+        "displayOrder": { "type": "number" },
+        "lastUpdatedDate": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["title", "content", "enabled", "displayOrder"]
+    },
+    "PromoCode": {
+      "title": "Promo Code",
+      "description": "Configured promotional vouchers and reward codes with strict redemption constraints",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "maxLength": 50 },
+        "normalizedCode": { "type": "string", "maxLength": 50 },
+        "rewardType": { "type": "string", "enum": ["fixed_amount"] },
+        "rewardAmount": { "type": "number" },
+        "balanceType": { "type": "string", "enum": ["bonus", "main", "winning"] },
+        "maxRedemptions": { "type": "number" },
+        "redemptionCount": { "type": "number" },
+        "maxUsesPerUser": { "type": "number" },
+        "minimumDeposit": { "type": "number" },
+        "eligibility": { "type": "string", "enum": ["all", "new", "existing"] },
+        "startAt": { "type": "string" },
+        "expiresAt": { "type": "string" },
+        "enabled": { "type": "boolean" },
+        "description": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "createdBy": { "type": "string" }
+      },
+      "required": ["code", "normalizedCode", "rewardAmount", "balanceType", "maxRedemptions", "startAt", "expiresAt", "enabled"]
+    },
+    "PromoRedemption": {
+      "title": "Promo Redemption Record",
+      "description": "Audit record of a user redeeming a promo code with transaction reference",
+      "type": "object",
+      "properties": {
+        "promoCodeId": { "type": "string" },
+        "code": { "type": "string" },
+        "userId": { "type": "string" },
+        "userName": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "freeFireName": { "type": "string" },
+        "freeFireUid": { "type": "string" },
+        "rewardAmount": { "type": "number" },
+        "balanceType": { "type": "string", "enum": ["bonus", "main", "winning"] },
+        "transactionId": { "type": "string" },
+        "status": { "type": "string", "enum": ["successful", "failed", "reversed"] },
+        "redeemedAt": { "type": "string" }
+      },
+      "required": ["promoCodeId", "code", "userId", "rewardAmount", "balanceType", "transactionId", "status", "redeemedAt"]
+    },
+    "SpinConfig": {
+      "title": "Daily Spin & Win Configuration",
+      "description": "Global settings for Daily Spin & Win, AdMob rewarded ads and daily user quotas",
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "dailySpinLimit": { "type": "number" },
+        "adsRequiredPerSpin": { "type": "number" },
+        "admobAppId": { "type": "string" },
+        "rewardedAdUnitId": { "type": "string" },
+        "rewardedAdTestUnitId": { "type": "string" },
+        "isTestingMode": { "type": "boolean" },
+        "cooldownMinutes": { "type": "number" },
+        "defaultBalanceType": { "type": "string", "enum": ["bonus", "main", "winning"] },
+        "updatedAt": { "type": "string" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["enabled", "dailySpinLimit", "adsRequiredPerSpin", "admobAppId", "rewardedAdUnitId"]
+    },
+    "SpinReward": {
+      "title": "Spin Wheel Reward Segment",
+      "description": "Configurable wheel reward slice with reward amount, probability weight, color, and destination balance",
+      "type": "object",
+      "properties": {
+        "label": { "type": "string", "maxLength": 50 },
+        "amount": { "type": "number" },
+        "balanceType": { "type": "string", "enum": ["bonus", "main", "winning"] },
+        "probability": { "type": "number" },
+        "color": { "type": "string", "maxLength": 20 },
+        "icon": { "type": "string", "maxLength": 30 },
+        "isEnabled": { "type": "boolean" },
+        "order": { "type": "number" }
+      },
+      "required": ["label", "amount", "balanceType", "probability", "isEnabled"]
+    },
+    "UserDailySpin": {
+      "title": "User Daily Spin Record",
+      "description": "Server-side daily spin counter and limits per user account preventing local bypass or reinstall resets",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "date": { "type": "string" },
+        "spinsCompleted": { "type": "number" },
+        "totalEarnedToday": { "type": "number" },
+        "lastSpinAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["userId", "date", "spinsCompleted"]
+    },
+    "SpinSession": {
+      "title": "Spin Session Verification",
+      "description": "Anti-cheat session tracking verified rewarded ad views before allowing reward roll and wallet credit",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "date": { "type": "string" },
+        "adsRequired": { "type": "number" },
+        "adsWatched": { "type": "number" },
+        "status": { "type": "string", "enum": ["initiated", "ads_completed", "reward_awarded", "expired"] },
+        "selectedRewardId": { "type": "string" },
+        "selectedRewardAmount": { "type": "number" },
+        "selectedRewardLabel": { "type": "string" },
+        "selectedBalanceType": { "type": "string" },
+        "spinTransactionId": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "expiresAt": { "type": "string" },
+        "completedAt": { "type": "string" }
+      },
+      "required": ["userId", "adsRequired", "adsWatched", "status", "createdAt", "expiresAt"]
+    },
+    "SpinHistory": {
+      "title": "Spin & Win History Log",
+      "description": "Immutable ledger record of spins, rewards distributed and wallet balance credits",
+      "type": "object",
+      "properties": {
+        "spinId": { "type": "string" },
+        "sessionId": { "type": "string" },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "userName": { "type": "string" },
+        "freeFireName": { "type": "string" },
+        "freeFireUid": { "type": "string" },
+        "rewardAmount": { "type": "number" },
+        "rewardLabel": { "type": "string" },
+        "balanceType": { "type": "string", "enum": ["bonus", "main", "winning"] },
+        "transactionId": { "type": "string" },
+        "date": { "type": "string" },
+        "timestamp": { "type": "string" }
+      },
+      "required": ["spinId", "userId", "rewardAmount", "balanceType", "transactionId", "timestamp"]
+    },
+    "SlideBanner": {
+      "title": "App Slide Banner",
+      "description": "Home screen and tournament carousel banners synchronized with User App",
+      "type": "object",
+      "properties": {
+        "bannerId": { "type": "string" },
+        "title": { "type": "string", "maxLength": 150 },
+        "subtitle": { "type": "string", "maxLength": 300 },
+        "badgeText": { "type": "string", "maxLength": 40 },
+        "buttonText": { "type": "string", "maxLength": 50 },
+        "linkUrl": { "type": "string", "maxLength": 1000 },
+        "imageUrl": { "type": "string", "maxLength": 600000 },
+        "targetType": { "type": "string", "enum": ["none", "tournament", "mode", "external_url"] },
+        "targetValue": { "type": "string", "maxLength": 500 },
+        "targetLabel": { "type": "string", "maxLength": 150 },
+        "displayOrder": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["bannerId", "title", "imageUrl", "displayOrder", "isActive"]
+    },
+    "TelegramPromoAnnouncement": {
+      "title": "Telegram Promo Code Announcement",
+      "description": "Individual promo code announcement message displayed in the Redeem Promo Code dialog",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "announcementId": { "type": "string" },
+        "message": { "type": "string", "maxLength": 1000 },
+        "isActive": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "enabled": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "displayOrder": { "type": "number" },
+        "order": { "type": "number" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "announcementId", "message", "isActive", "displayOrder", "createdAt", "updatedAt"]
+    },
+    "TelegramPromoSettings": {
+      "title": "Telegram Channel & Promo Announcements Settings",
+      "description": "Telegram channel promotion configuration and ordered promo code announcements",
+      "type": "object",
+      "properties": {
+        "promotionEnabled": { "type": "boolean" },
+        "isActive": { "type": "boolean" },
+        "channelName": { "type": "string", "maxLength": 200 },
+        "channelLink": { "type": "string", "maxLength": 1000 },
+        "updatedAt": { "type": "string" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["promotionEnabled", "channelName", "channelLink", "updatedAt"]
+    },
+    "AdMobSettings": {
+      "title": "Google AdMob Configuration",
+      "description": "Global AdMob App ID, Ad Unit IDs (Banner, Interstitial, Rewarded, Native, App Open), test mode, and screen placement controls",
+      "type": "object",
+      "properties": {
+        "adsEnabled": { "type": "boolean" },
+        "testMode": { "type": "boolean" },
+        "admobAppId": { "type": "string", "maxLength": 120 },
+        "publisherId": { "type": "string", "maxLength": 80 },
+        "bannerEnabled": { "type": "boolean" },
+        "bannerAdUnitId": { "type": "string", "maxLength": 120 },
+        "bannerPosition": { "type": "string", "enum": ["bottom", "top"] },
+        "interstitialEnabled": { "type": "boolean" },
+        "interstitialAdUnitId": { "type": "string", "maxLength": 120 },
+        "interstitialIntervalSeconds": { "type": "number" },
+        "interstitialClickInterval": { "type": "number" },
+        "rewardedEnabled": { "type": "boolean" },
+        "rewardedAdUnitId": { "type": "string", "maxLength": 120 },
+        "rewardedBonusAmount": { "type": "number" },
+        "dailyRewardedLimit": { "type": "number" },
+        "nativeEnabled": { "type": "boolean" },
+        "nativeAdUnitId": { "type": "string", "maxLength": 120 },
+        "nativeAdFrequency": { "type": "number" },
+        "appOpenEnabled": { "type": "boolean" },
+        "appOpenAdUnitId": { "type": "string", "maxLength": 120 },
+        "appOpenCooldownMinutes": { "type": "number" },
+        "showOnHome": { "type": "boolean" },
+        "showOnTournamentDetails": { "type": "boolean" },
+        "showInterstitialOnJoin": { "type": "boolean" },
+        "showOnWallet": { "type": "boolean" },
+        "showNativeInList": { "type": "boolean" },
+        "showRewardedForEarn": { "type": "boolean" },
+        "updatedAt": { "type": "string" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["adsEnabled", "testMode", "updatedAt"]
+    },
+    "PaymentGatewayControl": {
+      "title": "Global Payment Gateway Control",
+      "description": "Manual UPI-only active payment gateway control configuration synced to User App (no secrets stored)",
+      "type": "object",
+      "properties": {
+        "activePaymentGateway": { "type": "string", "enum": ["manual_upi", "none"] },
+        "manualUpiEnabled": { "type": "boolean" },
+        "enabled": { "type": "boolean" },
+        "enableManualDeposit": { "type": "boolean" },
+        "upiId": { "type": "string" },
+        "upiName": { "type": "string" },
+        "accountName": { "type": "string" },
+        "merchantName": { "type": "string" },
+        "qrCodeUrl": { "type": "string" },
+        "qrImageUrl": { "type": "string" },
+        "upiQrUrl": { "type": "string" },
+        "minDeposit": { "type": "number" },
+        "maxDeposit": { "type": "number" },
+        "paymentInstructions": { "type": "string" },
+        "instructions": { "type": "string" },
+        "supportEmail": { "type": "string", "format": "email" },
+        "supportContact": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["activePaymentGateway", "manualUpiEnabled", "updatedAt"]
+    },
+    "ManualUpiPaymentSettings": {
+      "title": "Manual UPI Payment Settings",
+      "description": "Authoritative Manual UPI payment configuration synced to User App",
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "enableManualDeposit": { "type": "boolean" },
+        "manualUpiEnabled": { "type": "boolean" },
+        "activePaymentGateway": { "type": "string", "enum": ["manual_upi", "none"] },
+        "upiId": { "type": "string" },
+        "upiName": { "type": "string" },
+        "accountName": { "type": "string" },
+        "merchantName": { "type": "string" },
+        "qrCodeUrl": { "type": "string" },
+        "qrImageUrl": { "type": "string" },
+        "upiQrUrl": { "type": "string" },
+        "minDeposit": { "type": "number" },
+        "maxDeposit": { "type": "number" },
+        "paymentInstructions": { "type": "string" },
+        "instructions": { "type": "string" },
+        "supportEmail": { "type": "string", "format": "email" },
+        "supportContact": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["enabled", "upiId", "accountName", "minDeposit", "maxDeposit", "updatedAt"]
+    },
+    "DataRequest": {
+      "title": "DPDP Data Request",
+      "description": "User data principal request for ACCESS, CORRECTION, or DELETION",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string" },
+        "userId": { "type": "string" },
+        "freeFireName": { "type": "string" },
+        "freeFireUid": { "type": "string" },
+        "requestType": { "type": "string", "enum": ["ACCESS", "CORRECTION", "DELETION"] },
+        "status": { "type": "string", "enum": ["pending", "processing", "completed", "rejected", "clarification_requested"] },
+        "description": { "type": "string", "maxLength": 2000 },
+        "assignedAdmin": { "type": "string" },
+        "assignedAdminUid": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "completedAt": { "type": "string" }
+      },
+      "required": ["userId", "requestType", "status", "createdAt"]
+    },
+    "UserConsentRecord": {
+      "title": "User Consent Record",
+      "description": "Read-only admin oversight of user privacy policy, terms, marketing, and notification consent",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "consentVersion": { "type": "string", "maxLength": 64 },
+        "privacyPolicyAccepted": { "type": "boolean" },
+        "termsAccepted": { "type": "boolean" },
+        "marketingConsent": { "type": "boolean" },
+        "notificationConsent": { "type": "boolean" },
+        "acceptedAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "withdrawnAt": { "type": "string" }
+      },
+      "required": ["userId", "consentVersion"]
+    },
+    "PrivacyAuditLog": {
+      "title": "Privacy Audit Log",
+      "description": "Immutable audit trail of all DPDP privacy actions taken by admins",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string" },
+        "requestId": { "type": "string" },
+        "userId": { "type": "string" },
+        "adminId": { "type": "string" },
+        "action": { "type": "string", "maxLength": 64 },
+        "timestamp": { "type": "string" },
+        "reason": { "type": "string" }
+      },
+      "required": ["adminId", "action", "timestamp"]
+    },
+    "PrivacyRetentionConfig": {
+      "title": "Privacy Retention Policy",
+      "description": "Configured data retention rules distinguishing deletable personal data from retained financial/security/audit records",
+      "type": "object",
+      "properties": {
+        "grievanceEmail": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["grievanceEmail", "updatedAt"]
+    },
+    "PrivacyCmsPage": {
+      "title": "Privacy Policy CMS Page",
+      "description": "Versioned, plain-text/XSS-safe Privacy Policy, Terms, Data Rights, and Grievance pages",
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string" },
+        "title": { "type": "string", "maxLength": 200 },
+        "version": { "type": "string" },
+        "status": { "type": "string", "enum": ["draft", "published"] },
+        "content": { "type": "string", "maxLength": 60000 },
+        "grievanceContact": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["slug", "title", "version", "status", "content", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "User",
+      "description": "User profile collection"
+    },
+    "/admins/{adminId}": {
+      "schema": "Admin",
+      "description": "Admin access list and RBAC permissions"
+    },
+    "/adminUsers/{adminId}": {
+      "schema": "AdminUser",
+      "description": "Collection of authorized admin users with active role validation"
+    },
+    "/tournaments/{tournamentId}": {
+      "schema": "Tournament",
+      "description": "Esports tournament documents"
+    },
+    "/tournamentRooms/{tournamentId}": {
+      "schema": "TournamentRoom",
+      "description": "Secure tournament room credentials isolated from public documents"
+    },
+    "/registrations/{registrationId}": {
+      "schema": "Registration",
+      "description": "Tournament slot registration entries"
+    },
+    "/wallets/{userId}": {
+      "schema": "Wallet",
+      "description": "User three-tier balances"
+    },
+    "/transactions/{transactionId}": {
+      "schema": "Transaction",
+      "description": "Immutable financial transaction ledger"
+    },
+    "/paymentOrders/{orderId}": {
+      "schema": "PaymentOrder",
+      "description": "Razorpay order records and signature verifications"
+    },
+    "/deposits/{depositId}": {
+      "schema": "DepositRequest",
+      "description": "Manual UPI deposit requests"
+    },
+    "/withdrawals/{withdrawalId}": {
+      "schema": "WithdrawalRequest",
+      "description": "User withdrawal payout requests"
+    },
+    "/kyc/{userId}": {
+      "schema": "KycSubmission",
+      "description": "Identity verification documents and status"
+    },
+    "/results/{resultId}": {
+      "schema": "TournamentResult",
+      "description": "Tournament match result submissions and kill proofs"
+    },
+    "/referrals/{referralId}": {
+      "schema": "Referral",
+      "description": "Referral program invite records"
+    },
+    "/leaderboard/{entryId}": {
+      "schema": "LeaderboardEntry",
+      "description": "Public tournament rankings and earnings leaderboard"
+    },
+    "/announcements/{announcementId}": {
+      "schema": "Announcement",
+      "description": "Announcements and broadcast messages"
+    },
+    "/appSettings/{settingDoc}": {
+      "schema": "AppSettings",
+      "description": "Platform global configuration documents"
+    },
+    "/supportTickets/{ticketId}": {
+      "schema": "SupportTicket",
+      "description": "Support tickets and user queries"
+    },
+    "/auditLogs/{logId}": {
+      "schema": "AuditLog",
+      "description": "Append-only admin action audit log"
+    },
+    "/app_content/{contentId}": {
+      "schema": "AppContent",
+      "description": "Dynamic Support & Guidelines and Legal & Policies content"
+    },
+    "/social_tasks/{taskId}": {
+      "schema": "SocialTask",
+      "description": "Social Media Follow & Earn tasks"
+    },
+    "/social_claims/{claimId}": {
+      "schema": "SocialClaim",
+      "description": "Social task rewards and claims tracking"
+    },
+    "/supportItems/{itemId}": {
+      "schema": "SupportItem",
+      "description": "Dynamic customer support and help items"
+    },
+    "/socialChannels/{channelId}": {
+      "schema": "SocialChannel",
+      "description": "Official social channels and community links"
+    },
+    "/legalPolicies/{policyId}": {
+      "schema": "LegalPolicy",
+      "description": "Legal and policies pages and guidelines"
+    },
+    "/promoCodes/{promoCodeId}": {
+      "schema": "PromoCode",
+      "description": "Promotional codes and voucher coupons with redemption limits"
+    },
+    "/promoRedemptions/{redemptionId}": {
+      "schema": "PromoRedemption",
+      "description": "Ledger of promo code claims and rewards credited to user accounts"
+    },
+    "/spin_config/{configId}": {
+      "schema": "SpinConfig",
+      "description": "Daily Spin & Win global and AdMob rewarded ads configuration"
+    },
+    "/spin_rewards/{rewardId}": {
+      "schema": "SpinReward",
+      "description": "Spin wheel reward slices, amounts, colors, and probabilities"
+    },
+    "/user_daily_spins/{dailySpinId}": {
+      "schema": "UserDailySpin",
+      "description": "Server-side daily user spin counter enforcing daily limits"
+    },
+    "/spin_sessions/{sessionId}": {
+      "schema": "SpinSession",
+      "description": "Active spin verification session validating rewarded ad views"
+    },
+    "/spin_history/{spinHistoryId}": {
+      "schema": "SpinHistory",
+      "description": "Immutable ledger of rewarded spins and wallet balance distributions"
+    },
+    "/banners/{bannerId}": {
+      "schema": "SlideBanner",
+      "description": "Primary Home Screen carousel banners read by MOIN BATTLE User App"
+    },
+    "/slideBanners/{bannerId}": {
+      "schema": "SlideBanner",
+      "description": "Mirror collection for home and tournament carousel slide banners"
+    },
+    "/telegramPromoSettings/{configId}": {
+      "schema": "TelegramPromoSettings",
+      "description": "Public Telegram channel settings and active promo code announcements"
+    },
+    "/promoAnnouncements/{announcementId}": {
+      "schema": "TelegramPromoAnnouncement",
+      "description": "Individual promo code announcements displayed inside the Redeem Promo Code dialog"
+    },
+    "/admobConfig/{configId}": {
+      "schema": "AdMobSettings",
+      "description": "Public Google AdMob configuration and ad unit IDs read by the User App"
+    },
+    "/admob_config/{configId}": {
+      "schema": "AdMobSettings",
+      "description": "Snake-case mirror collection for Google AdMob settings read by the Android User App"
+    },
+    "/paymentSettings/manualUpi": {
+      "schema": "ManualUpiPaymentSettings",
+      "description": "Authoritative Manual UPI configuration (UPI ID, Account Name, QR Code, Deposit Limits, Instructions, Support Email)"
+    },
+    "/appSettings/global": {
+      "schema": "PaymentGatewayControl",
+      "description": "Authoritative global active payment gateway flag (activePaymentGateway: manual_upi or none)"
+    },
+    "/appSettings/paymentGateway": {
+      "schema": "PaymentGatewayControl",
+      "description": "Mirror active payment gateway status document (manual_upi or none)"
+    },
+    "/appSettings/privacyRetention": {
+      "schema": "PrivacyRetentionConfig",
+      "description": "DPDP data retention schedule and grievance contact configuration"
+    },
+    "/dataRequests/{requestId}": {
+      "schema": "DataRequest",
+      "description": "User DPDP data access, correction, and deletion requests"
+    },
+    "/consents/{consentId}": {
+      "schema": "UserConsentRecord",
+      "description": "User privacy/terms/marketing/notification consent records"
+    },
+    "/privacyAuditLogs/{logId}": {
+      "schema": "PrivacyAuditLog",
+      "description": "Immutable audit log of all DPDP privacy workflow actions"
+    },
+    "/privacyCmsPages/{pageId}": {
+      "schema": "PrivacyCmsPage",
+      "description": "Versioned XSS-safe Privacy Policy and DPDP legal pages"
+    }
+  }
+}
+

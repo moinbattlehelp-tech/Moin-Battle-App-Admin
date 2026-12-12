@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="mbShieldGrad" x1="28" y1="20" x2="228" y2="236" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f97316"/>
+      <stop offset="50%" stop-color="#ea580c"/>
+      <stop offset="100%" stop-color="#9a3412"/>
+    </linearGradient>
+    <linearGradient id="mbInnerGrad" x1="48" y1="40" x2="208" y2="216" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#18181b"/>
+      <stop offset="100%" stop-color="#09090b"/>
+    </linearGradient>
+    <linearGradient id="mbGoldGrad" x1="64" y1="56" x2="192" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fef08a"/>
+      <stop offset="45%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#ea580c"/>
+    </linearGradient>
+  </defs>
+  <!-- Outer Shield Crest -->
+  <path d="M128 14L226 54V126C226 184 184 225 128 244C72 225 30 184 30 126V54L128 14Z" fill="url(#mbShieldGrad)" stroke="#fbbf24" stroke-width="6" stroke-linejoin="round"/>
+  <!-- Inner Dark Core -->
+  <path d="M128 30L210 64V124C210 173 175 208 128 225C81 208 46 173 46 124V64L128 30Z" fill="url(#mbInnerGrad)" stroke="#f97316" stroke-width="3" stroke-opacity="0.6"/>
+  <!-- Crown Accent -->
+  <path d="M92 74L110 56L128 72L146 56L164 74H92Z" fill="url(#mbGoldGrad)"/>
+  <!-- Bold Esports 'M' & 'B' Monogram -->
+  <path d="M68 172V92H92L116 134L140 92H164V116C177 118 186 127 186 140C186 158 172 172 152 172H140V128L118 164H114L92 128V172H68ZM158 152C164 152 168 147 168 141C168 135 164 131 158 131H154V152H158Z" fill="url(#mbGoldGrad)"/>
+  <!-- Bottom Flame Strike -->
+  <path d="M98 188L128 204L158 188L128 195L98 188Z" fill="#f97316"/>
+</svg>

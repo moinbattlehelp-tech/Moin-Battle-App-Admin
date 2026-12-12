@@ -1,0 +1,1401 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Global Safety Net (Default-Deny)
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Authenticated non-anonymous user check (prevents unauthenticated/anonymous financial & join abuse)
+    function isNonAnonymousAuth() {
+      return request.auth != null &&
+        request.auth.uid != null &&
+        (!('firebase' in request.auth.token) ||
+          request.auth.token.firebase.get('sign_in_provider', '') != 'anonymous');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Helper to check if a document's user field matches the authenticated user
+    function matchesAuthUid(data) {
+      return isSignedIn() && (
+        data.get('userId', '') == request.auth.uid ||
+        data.get('uid', '') == request.auth.uid ||
+        data.get('user_id', '') == request.auth.uid ||
+        data.get('playerUid', '') == request.auth.uid ||
+        data.get('playerId', '') == request.auth.uid ||
+        data.get('customerUid', '') == request.auth.uid ||
+        data.get('senderUid', '') == request.auth.uid ||
+        data.get('senderId', '') == request.auth.uid
+      );
+    }
+
+    function isUnsetOrBlank(data, key) {
+      return !(key in data) || data[key] == null || data[key] == '';
+    }
+
+    function isTicketOpenForUser(ticketData) {
+      return ticketData != null &&
+        ticketData.get('status', 'open') is string &&
+        !(ticketData.get('status', 'open').lower() in ['closed', 'close']);
+    }
+
+    function isRoomCredentialReleased(res) {
+      return res != null && (
+        res.data.get('isReleased', false) == true ||
+        res.data.get('isRoomReleased', false) == true ||
+        res.data.get('roomReleased', false) == true ||
+        res.data.get('published', false) == true
+      );
+    }
+
+    // Designated primary Admin Web accounts (verified UID + verified email)
+    function isDesignatedAdmin() {
+      return isSignedIn() && (
+        request.auth.uid == 'eezF2XrzTnbmxOhaYNRdaZwgl233' ||
+        request.auth.uid == '4OW4PUFY6sZsT6mwRdpSVs38b7s1' ||
+        request.auth.uid == 'caIhHZFviNYTIvdjpoZGDR2JPlb2' ||
+        request.auth.uid == 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82' ||
+        (
+          'email' in request.auth.token &&
+          request.auth.token.email is string &&
+          request.auth.token.get('email_verified', false) == true && (
+            request.auth.token.email.lower() == 'allgaming95110@gmail.com' ||
+            request.auth.token.email.lower() == 'moinbattlehelp@gmail.com'
+          )
+        )
+      );
+    }
+
+    // Active entry in adminUsers/{uid}
+    function hasActiveAdminUserDoc() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/adminUsers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.get('active', true) != false &&
+        get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.get('status', 'active') != 'disabled';
+    }
+
+    // Active entry in admins/{uid}
+    function hasActiveLegacyAdminDoc() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('active', true) != false &&
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('status', 'active') != 'disabled';
+    }
+
+    // Reusable helper: checks if the current user is an active Admin
+    function isAdmin() {
+      return isSignedIn() && (
+        isDesignatedAdmin() ||
+        hasActiveAdminUserDoc() ||
+        hasActiveLegacyAdminDoc()
+      );
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn() && (
+        isDesignatedAdmin() ||
+        (
+          hasActiveAdminUserDoc() &&
+          (
+            get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.get('role', '') == 'super_admin' ||
+            'all' in get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.get('permissions', [])
+          )
+        ) ||
+        (
+          hasActiveLegacyAdminDoc() &&
+          (
+            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', '') == 'super_admin' ||
+            'all' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('permissions', [])
+          )
+        )
+      );
+    }
+
+    // Granular DPDP privacy permission check against active adminUsers/{uid} or admins/{uid}
+    function hasPrivacyPermissionInDoc(data, perm) {
+      return data.get('role', '') == 'super_admin' ||
+        'all' in data.get('permissions', []) ||
+        perm in data.get('permissions', []) ||
+        (
+          perm == 'privacy_view' && (
+            'privacy_process' in data.get('permissions', []) ||
+            'privacy_export' in data.get('permissions', []) ||
+            'privacy_delete' in data.get('permissions', [])
+          )
+        );
+    }
+
+    function hasPrivacyPermission(perm) {
+      return isSignedIn() && (
+        isDesignatedAdmin() ||
+        (
+          hasActiveAdminUserDoc() &&
+          hasPrivacyPermissionInDoc(
+            get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data,
+            perm
+          )
+        ) ||
+        (
+          hasActiveLegacyAdminDoc() &&
+          hasPrivacyPermissionInDoc(
+            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data,
+            perm
+          )
+        )
+      );
+    }
+
+    // Enforces Manual UPI / Lumoupi UPI payment gateway configuration and forbids secrets in public Firestore docs
+    function isValidPaymentGatewayWrite(data) {
+      return data.get('activePaymentGateway', 'none') in ['manual_upi', 'lumoupi', 'none'] &&
+        !data.keys().hasAny([
+          'apiToken',
+          'secret',
+          'secretKey',
+          'secret_key',
+          'apiSecret',
+          'privateKey'
+        ]);
+    }
+
+    function isValidManualUpiSettingsWrite(data) {
+      return isValidPaymentGatewayWrite(data) &&
+        (!('minDeposit' in data) || (data.minDeposit is number && data.minDeposit >= 1 && data.minDeposit <= 10000000)) &&
+        (!('maxDeposit' in data) || (data.maxDeposit is number && data.maxDeposit >= 1 && data.maxDeposit <= 10000000 && data.maxDeposit >= data.get('minDeposit', 1)));
+    }
+
+    // Validates that an authenticated non-anonymous user creating a Manual UPI deposit
+    // can include default nullable fields (approvalStatus: 'PENDING', isApproved: false, approvedBy: null)
+    // while strictly blocking forged approvals, balance credits, or another user's UID.
+    function isValidUserDepositCreate(data) {
+      return isNonAnonymousAuth() &&
+        matchesAuthUid(data) &&
+        data.get('amount', 0) is number &&
+        data.get('amount', 0) > 0 &&
+        data.get('amount', 0) <= 1000000 &&
+        data.get('status', 'pending') is string &&
+        data.get('status', 'pending').lower() in ['pending', 'submitted', 'under_review'] &&
+        (
+          !('approvalStatus' in data) ||
+          data.approvalStatus == null ||
+          data.approvalStatus == '' ||
+          (data.approvalStatus is string && data.approvalStatus.lower() in ['pending', 'submitted', 'under_review'])
+        ) &&
+        data.get('balanceCredited', false) != true &&
+        data.get('balance_credited', false) != true &&
+        data.get('isApproved', false) != true &&
+        isUnsetOrBlank(data, 'approvedBy') &&
+        isUnsetOrBlank(data, 'approvedByEmail') &&
+        isUnsetOrBlank(data, 'approvedAt') &&
+        isUnsetOrBlank(data, 'creditedAt') &&
+        isUnsetOrBlank(data, 'processedBy') &&
+        isUnsetOrBlank(data, 'processedAt') &&
+        isUnsetOrBlank(data, 'verifiedAt') &&
+        isUnsetOrBlank(data, 'reviewedBy') &&
+        isUnsetOrBlank(data, 'reviewedAt') &&
+        isUnsetOrBlank(data, 'rejectedBy') &&
+        isUnsetOrBlank(data, 'rejectedByEmail') &&
+        isUnsetOrBlank(data, 'rejectedAt');
+    }
+
+    function isValidUserWithdrawalCreate(data) {
+      return isNonAnonymousAuth() &&
+        matchesAuthUid(data) &&
+        data.get('amount', 0) is number &&
+        data.get('amount', 0) > 0 &&
+        data.get('amount', 0) <= 1000000 &&
+        data.get('status', 'pending') is string &&
+        data.get('status', 'pending').lower() == 'pending' &&
+        data.get('payoutProcessed', false) != true &&
+        data.get('refundProcessed', false) != true &&
+        isUnsetOrBlank(data, 'reviewedBy') &&
+        isUnsetOrBlank(data, 'reviewedAt') &&
+        isUnsetOrBlank(data, 'processedAt');
+    }
+
+    function isValidUserWalletCreate(data) {
+      return data.get('mainBalance', 0) is number &&
+        data.get('mainBalance', 0) >= 0 &&
+        data.get('mainBalance', 0) <= 10000 &&
+        data.get('bonusBalance', 0) is number &&
+        data.get('bonusBalance', 0) >= 0 &&
+        data.get('bonusBalance', 0) <= 10000 &&
+        data.get('winningBalance', 0) is number &&
+        data.get('winningBalance', 0) >= 0 &&
+        data.get('winningBalance', 0) <= 10000 &&
+        data.get('totalDeposits', 0) == 0 &&
+        data.get('totalWithdrawals', 0) == 0;
+    }
+
+    function isValidUserWalletMetadataUpdate() {
+      return request.resource.data.get('totalDeposits', 0) == resource.data.get('totalDeposits', 0) &&
+        request.resource.data.get('mainBalance', 0) is number &&
+        request.resource.data.get('mainBalance', 0) >= 0 &&
+        request.resource.data.get('bonusBalance', 0) is number &&
+        request.resource.data.get('bonusBalance', 0) >= 0 &&
+        request.resource.data.get('winningBalance', 0) is number &&
+        request.resource.data.get('winningBalance', 0) >= 0 &&
+        (request.resource.data.get('mainBalance', 0) - resource.data.get('mainBalance', 0)) <= 10000 &&
+        (request.resource.data.get('bonusBalance', 0) - resource.data.get('bonusBalance', 0)) <= 10000 &&
+        (request.resource.data.get('winningBalance', 0) - resource.data.get('winningBalance', 0)) <= 10000;
+    }
+
+    function isValidUserTransactionCreate(data) {
+      return isSignedIn() &&
+        matchesAuthUid(data) &&
+        !(data.get('transactionType', '') in [
+          'Deposit',
+          'Admin Adjustment',
+          'Prize Reward',
+          'Kill Reward',
+          'Deposit Refund'
+        ]) &&
+        !(data.get('type', '') in [
+          'deposit',
+          'admin_adjustment',
+          'prize',
+          'kill_reward'
+        ]);
+    }
+
+    // Validates that a normal authenticated non-anonymous player is only updating match join / slot counter fields
+    function isValidPlayerMatchJoinUpdate() {
+      return isNonAnonymousAuth() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'registeredCount',
+          'joined',
+          'joinedCount',
+          'currentParticipants',
+          'joinedParticipants',
+          'joinedPlayers',
+          'registered_count',
+          'participants',
+          'joinedPlayersList',
+          'registeredPlayers',
+          'joinedUsers',
+          'slotsLeft',
+          'availableSlots',
+          'tournamentStatus',
+          'status',
+          'matchStatus',
+          'updatedAt',
+          'serverUpdatedAt'
+        ]);
+    }
+
+    // ===============================================================
+    // 1. Admin RBAC Collections (adminUsers & admins)
+    // ===============================================================
+    match /adminUsers/{adminId} {
+      allow get: if isOwner(adminId) || isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isSuperAdmin() || (
+        isOwner(adminId) && isDesignatedAdmin()
+      );
+      allow delete: if isSuperAdmin() && adminId != 'eezF2XrzTnbmxOhaYNRdaZwgl233' && adminId != '4OW4PUFY6sZsT6mwRdpSVs38b7s1' && adminId != 'caIhHZFviNYTIvdjpoZGDR2JPlb2' && adminId != 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82';
+    }
+
+    match /admins/{adminId} {
+      allow get: if isOwner(adminId) || isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isSuperAdmin() || (
+        isOwner(adminId) && isDesignatedAdmin()
+      );
+      allow delete: if isSuperAdmin() && adminId != 'eezF2XrzTnbmxOhaYNRdaZwgl233' && adminId != '4OW4PUFY6sZsT6mwRdpSVs38b7s1' && adminId != 'caIhHZFviNYTIvdjpoZGDR2JPlb2' && adminId != 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82';
+    }
+
+    // ===============================================================
+    // 2. Users & Player Profiles (users & profiles)
+    // ===============================================================
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isAdmin() || (
+        isOwner(userId) &&
+        !request.resource.data.keys().hasAny(['role', 'isAdmin'])
+      );
+      allow update: if isAdmin() || (
+        isOwner(userId) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'accountStatus', 'kycStatus', 'blockedAt', 'blockedBy', 'blockReason', 'role', 'isAdmin'
+        ])
+      );
+      allow delete: if isAdmin();
+
+      match /{subcollection}/{docId} {
+        allow read: if isOwner(userId) || isAdmin();
+        allow write: if isOwner(userId) || isAdmin();
+      }
+    }
+
+    // Covers both top-level /profiles/{userId} and nested collectionGroup profiles
+    match /{path=**}/profiles/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (
+        isOwner(userId) &&
+        !request.resource.data.keys().hasAny(['role', 'isAdmin'])
+      );
+      allow update: if isAdmin() || (
+        isOwner(userId) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'accountStatus', 'kycStatus', 'blockedAt', 'blockedBy', 'blockReason', 'role', 'isAdmin'
+        ])
+      );
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 3. Wallets & Financial Balances (Normal users CANNOT modify balances)
+    // ===============================================================
+    // Covers both top-level /wallets/{userId} and nested collectionGroup wallets
+    match /{path=**}/wallets/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isOwner(userId) || isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (isOwner(userId) && isValidUserWalletCreate(request.resource.data));
+      allow update: if isAdmin() || (isOwner(userId) && isValidUserWalletMetadataUpdate());
+      allow delete: if isAdmin();
+    }
+
+    match /wallet/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isOwner(userId) || isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (isOwner(userId) && isValidUserWalletCreate(request.resource.data));
+      allow update: if isAdmin() || (isOwner(userId) && isValidUserWalletMetadataUpdate());
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 4. Tournaments & Matches
+    // ===============================================================
+    match /tournaments/{tournamentId} {
+      allow get, list: if true;
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || isValidPlayerMatchJoinUpdate();
+
+      match /joinedPlayers/{participantId} {
+        allow read: if isSignedIn();
+        allow create, update: if isAdmin() || (isNonAnonymousAuth() && (participantId == request.auth.uid || matchesAuthUid(request.resource.data)));
+        allow delete: if isAdmin() || isOwner(participantId);
+      }
+
+      match /scores/{userId} {
+        allow get, list: if true;
+        allow write: if isAdmin();
+      }
+    }
+
+    match /matches/{matchId} {
+      allow get, list: if true;
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || isValidPlayerMatchJoinUpdate();
+    }
+
+    // ===============================================================
+    // 5. Room Credentials (tournamentRooms, roomCredentials, room_credentials)
+    // ===============================================================
+    match /tournamentRooms/{tournamentId} {
+      allow get: if isAdmin() || (isSignedIn() && isRoomCredentialReleased(resource));
+      allow list: if isAdmin() || (isSignedIn() && isRoomCredentialReleased(resource));
+      allow write: if isAdmin();
+    }
+
+    // Covers both top-level /roomCredentials/{tournamentId} and nested collectionGroup roomCredentials
+    match /{path=**}/roomCredentials/{tournamentId} {
+      allow get: if isAdmin() || (isSignedIn() && isRoomCredentialReleased(resource));
+      allow list: if isAdmin() || (isSignedIn() && isRoomCredentialReleased(resource));
+      allow write: if isAdmin();
+    }
+
+    match /room_credentials/{tournamentId} {
+      allow get: if isAdmin() || (isSignedIn() && isRoomCredentialReleased(resource));
+      allow list: if isAdmin() || (isSignedIn() && isRoomCredentialReleased(resource));
+      allow write: if isAdmin();
+    }
+
+    // ===============================================================
+    // 6. Match Participation & Registrations
+    // ===============================================================
+    // Covers top-level /registrations, /tournaments/{id}/registrations, and collectionGroup registrations
+    match /{path=**}/registrations/{registrationId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin() || (isNonAnonymousAuth() && (registrationId == request.auth.uid || matchesAuthUid(request.resource.data)));
+      allow update, delete: if isAdmin() || (isSignedIn() && (registrationId == request.auth.uid || matchesAuthUid(resource.data)));
+    }
+
+    match /tournamentRegistrations/{registrationId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
+      allow update, delete: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+    }
+
+    // Covers top-level /matchParticipants and collectionGroup matchParticipants
+    match /{path=**}/matchParticipants/{participantId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || matchesAuthUid(request.resource.data)));
+      allow update, delete: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || matchesAuthUid(resource.data)));
+    }
+
+    match /match_participants/{participantId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
+      allow update, delete: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+    }
+
+    // Covers top-level /participants, /tournaments/{id}/participants, and collectionGroup participants
+    match /{path=**}/participants/{participantId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin() || (isNonAnonymousAuth() && (participantId == request.auth.uid || matchesAuthUid(request.resource.data)));
+      allow update, delete: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || matchesAuthUid(resource.data)));
+    }
+
+    // ===============================================================
+    // 7. Immutable Transactions Ledger
+    // ===============================================================
+    // Covers top-level /transactions and collectionGroup transactions
+    match /{path=**}/transactions/{transactionId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || isValidUserTransactionCreate(request.resource.data);
+      allow update, delete: if isAdmin();
+    }
+
+    match /wallet_transactions/{transactionId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || isValidUserTransactionCreate(request.resource.data);
+      allow update, delete: if isAdmin();
+    }
+
+    // Covers top-level /walletTransactions and collectionGroup walletTransactions
+    match /{path=**}/walletTransactions/{transactionId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || isValidUserTransactionCreate(request.resource.data);
+      allow update, delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 8. Payment Orders (Historical Records)
+    // ===============================================================
+    match /payments/{paymentId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 9. Deposits (Manual UPI Deposits — Admin-only approve/reject)
+    // ===============================================================
+    match /{path=**}/deposits/{depositId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || isValidUserDepositCreate(request.resource.data);
+      allow update, delete: if isAdmin();
+    }
+
+    match /{path=**}/depositRequests/{depositId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || isValidUserDepositCreate(request.resource.data);
+      allow update, delete: if isAdmin();
+    }
+
+    match /{path=**}/deposit_requests/{depositId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || isValidUserDepositCreate(request.resource.data);
+      allow update, delete: if isAdmin();
+    }
+
+    match /manualDeposits/{depositId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || isValidUserDepositCreate(request.resource.data);
+      allow update, delete: if isAdmin();
+    }
+
+    match /upi_deposits/{depositId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || isValidUserDepositCreate(request.resource.data);
+      allow update, delete: if isAdmin();
+    }
+
+    match /wallet_deposits/{depositId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || isValidUserDepositCreate(request.resource.data);
+      allow update, delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 10. Withdrawals (Non-anonymous verified auth required; Admin-only approve/reject)
+    // ===============================================================
+    match /{path=**}/withdrawals/{withdrawalId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || isValidUserWithdrawalCreate(request.resource.data);
+      allow update, delete: if isAdmin();
+    }
+
+    match /{path=**}/withdrawal_requests/{withdrawalId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || isValidUserWithdrawalCreate(request.resource.data);
+      allow update, delete: if isAdmin();
+    }
+
+    match /withdrawalRequests/{withdrawalId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || isValidUserWithdrawalCreate(request.resource.data);
+      allow update, delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 11. KYC Submissions (kyc & kycSubmissions)
+    // ===============================================================
+    match /kyc/{submissionId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
+      allow update, delete: if isAdmin();
+    }
+
+    match /kycSubmissions/{submissionId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
+      allow update, delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 12. Tournament Results
+    // ===============================================================
+    match /results/{resultId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
+      allow update, delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 13. Referrals
+    // ===============================================================
+    match /referrals/{referralId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn();
+      allow update, delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 14. Leaderboards
+    // ===============================================================
+    match /leaderboard/{entryId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    // ===============================================================
+    // 15. Broadcast Notifications & In-App Announcements
+    // ===============================================================
+    match /announcements/{announcementId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /broadcasts/{broadcastId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /inAppAnnouncements/{announcementId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /appAnnouncements/{announcementId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /notifications/{notifId} {
+      allow get, list: if true;
+      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
+      allow delete: if isAdmin();
+      allow update: if isAdmin() || (
+        isSignedIn() && (
+          resource.data.get('userId', '') == request.auth.uid ||
+          resource.data.get('targetUserId', '') == request.auth.uid ||
+          resource.data.get('target', '') == 'all'
+        )
+      );
+    }
+
+    match /userNotifications/{notifId} {
+      allow get, list: if true;
+      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
+      allow delete: if isAdmin();
+      allow update: if isSignedIn();
+    }
+
+    // Server & Admin Panel persistent alerts (15-min match start alerts, support notifications)
+    match /adminNotifications/{notifId} {
+      allow read, write: if isAdmin();
+    }
+
+    // ===============================================================
+    // 16. App Settings & Manual UPI Payment Settings
+    // ===============================================================
+    match /appSettings/global {
+      allow get, list: if true;
+      allow create, update: if isSuperAdmin() && isValidManualUpiSettingsWrite(request.resource.data);
+      allow delete: if isSuperAdmin();
+    }
+
+    match /appSettings/paymentGateway {
+      allow get, list: if true;
+      allow create, update: if isSuperAdmin() && isValidPaymentGatewayWrite(request.resource.data);
+      allow delete: if isSuperAdmin();
+    }
+
+    match /appSettings/privacyRetention {
+      allow get, list: if hasPrivacyPermission('privacy_view');
+      allow write: if hasPrivacyPermission('privacy_process');
+    }
+
+    match /appSettings/{settingId} {
+      allow get, list: if settingId != 'global' && settingId != 'paymentGateway' && settingId != 'privacyRetention';
+      allow write: if settingId != 'global' && settingId != 'paymentGateway' && settingId != 'privacyRetention' && isAdmin();
+    }
+
+    match /settings/{settingId} {
+      allow get, list: if true;
+      allow create, update: if isSuperAdmin() && isValidManualUpiSettingsWrite(request.resource.data);
+      allow delete: if isSuperAdmin();
+    }
+
+    match /paymentSettings/{settingId} {
+      allow get, list: if true;
+      allow create, update: if isSuperAdmin() && isValidManualUpiSettingsWrite(request.resource.data);
+      allow delete: if isSuperAdmin();
+    }
+
+    // Backend / Super-Admin only payment gateway secrets (e.g. Lumoupi secret_key) — NEVER readable by User App
+    match /paymentSettingsSecrets/{settingId} {
+      allow read, write: if isSuperAdmin();
+    }
+
+    match /app_config/{configId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /config/{configId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    // ===============================================================
+    // 17. Historical Payment Orders & Idempotency Locks (Admin-only write)
+    // ===============================================================
+    match /paymentOrders/{orderId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /paymentIdempotency/{orderId} {
+      allow read, write: if isAdmin();
+    }
+
+    // ===============================================================
+    // 18. Support Tickets & Private Real-Time Chat
+    // - Private per user (owner + admin only)
+    // - Only Admin can close/change ticket status
+    // - Closed tickets reject new user messages while preserving history
+    // ===============================================================
+    match /supportTickets/{ticketId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (
+        isNonAnonymousAuth() &&
+        matchesAuthUid(request.resource.data) &&
+        request.resource.data.get('status', 'open') is string &&
+        request.resource.data.get('status', 'open').lower() == 'open'
+      );
+      allow update: if isAdmin() || (
+        isNonAnonymousAuth() &&
+        matchesAuthUid(resource.data) &&
+        isTicketOpenForUser(resource.data) &&
+        request.resource.data.get('userId', resource.data.get('userId', '')) == resource.data.get('userId', '') &&
+        request.resource.data.get('status', resource.data.get('status', 'open')).lower() == resource.data.get('status', 'open').lower()
+      );
+      allow delete: if false;
+
+      match /{subcollection}/{docId} {
+        allow read: if isAdmin() || (
+          isSignedIn() &&
+          exists(/databases/$(database)/documents/supportTickets/$(ticketId)) &&
+          matchesAuthUid(get(/databases/$(database)/documents/supportTickets/$(ticketId)).data)
+        );
+        allow create: if isAdmin() || (
+          isNonAnonymousAuth() &&
+          exists(/databases/$(database)/documents/supportTickets/$(ticketId)) &&
+          matchesAuthUid(get(/databases/$(database)/documents/supportTickets/$(ticketId)).data) &&
+          isTicketOpenForUser(get(/databases/$(database)/documents/supportTickets/$(ticketId)).data) &&
+          request.resource.data.get('sender', 'user') == 'user' &&
+          (matchesAuthUid(request.resource.data) || !('senderUid' in request.resource.data))
+        );
+        allow update: if isAdmin();
+        allow delete: if false;
+      }
+    }
+
+    match /support_tickets/{ticketId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (
+        isNonAnonymousAuth() &&
+        matchesAuthUid(request.resource.data) &&
+        request.resource.data.get('status', 'open').lower() == 'open'
+      );
+      allow update: if isAdmin() || (
+        isNonAnonymousAuth() &&
+        matchesAuthUid(resource.data) &&
+        isTicketOpenForUser(resource.data) &&
+        request.resource.data.get('status', resource.data.get('status', 'open')).lower() == resource.data.get('status', 'open').lower()
+      );
+      allow delete: if false;
+
+      match /{subcollection}/{docId} {
+        allow read: if isAdmin() || (
+          isSignedIn() &&
+          exists(/databases/$(database)/documents/support_tickets/$(ticketId)) &&
+          matchesAuthUid(get(/databases/$(database)/documents/support_tickets/$(ticketId)).data)
+        );
+        allow create: if isAdmin() || (
+          isNonAnonymousAuth() &&
+          exists(/databases/$(database)/documents/support_tickets/$(ticketId)) &&
+          matchesAuthUid(get(/databases/$(database)/documents/support_tickets/$(ticketId)).data) &&
+          isTicketOpenForUser(get(/databases/$(database)/documents/support_tickets/$(ticketId)).data) &&
+          request.resource.data.get('sender', 'user') == 'user'
+        );
+        allow update: if isAdmin();
+        allow delete: if false;
+      }
+    }
+
+    match /tickets/{ticketId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (
+        isNonAnonymousAuth() &&
+        matchesAuthUid(request.resource.data) &&
+        request.resource.data.get('status', 'open').lower() == 'open'
+      );
+      allow update: if isAdmin() || (
+        isNonAnonymousAuth() &&
+        matchesAuthUid(resource.data) &&
+        isTicketOpenForUser(resource.data) &&
+        request.resource.data.get('status', resource.data.get('status', 'open')).lower() == resource.data.get('status', 'open').lower()
+      );
+      allow delete: if false;
+
+      match /{subcollection}/{docId} {
+        allow read: if isAdmin() || (
+          isSignedIn() &&
+          exists(/databases/$(database)/documents/tickets/$(ticketId)) &&
+          matchesAuthUid(get(/databases/$(database)/documents/tickets/$(ticketId)).data)
+        );
+        allow create: if isAdmin() || (
+          isNonAnonymousAuth() &&
+          exists(/databases/$(database)/documents/tickets/$(ticketId)) &&
+          matchesAuthUid(get(/databases/$(database)/documents/tickets/$(ticketId)).data) &&
+          isTicketOpenForUser(get(/databases/$(database)/documents/tickets/$(ticketId)).data) &&
+          request.resource.data.get('sender', 'user') == 'user'
+        );
+        allow update: if isAdmin();
+        allow delete: if false;
+      }
+    }
+
+    match /helpdesk/{ticketId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (
+        isNonAnonymousAuth() &&
+        matchesAuthUid(request.resource.data) &&
+        request.resource.data.get('status', 'open').lower() == 'open'
+      );
+      allow update: if isAdmin() || (
+        isNonAnonymousAuth() &&
+        matchesAuthUid(resource.data) &&
+        isTicketOpenForUser(resource.data) &&
+        request.resource.data.get('status', resource.data.get('status', 'open')).lower() == resource.data.get('status', 'open').lower()
+      );
+      allow delete: if false;
+
+      match /{subcollection}/{docId} {
+        allow read: if isAdmin() || (
+          isSignedIn() &&
+          exists(/databases/$(database)/documents/helpdesk/$(ticketId)) &&
+          matchesAuthUid(get(/databases/$(database)/documents/helpdesk/$(ticketId)).data)
+        );
+        allow create: if isAdmin() || (
+          isNonAnonymousAuth() &&
+          exists(/databases/$(database)/documents/helpdesk/$(ticketId)) &&
+          matchesAuthUid(get(/databases/$(database)/documents/helpdesk/$(ticketId)).data) &&
+          isTicketOpenForUser(get(/databases/$(database)/documents/helpdesk/$(ticketId)).data) &&
+          request.resource.data.get('sender', 'user') == 'user'
+        );
+        allow update: if isAdmin();
+        allow delete: if false;
+      }
+    }
+
+    match /{path=**}/supportTickets/{ticketId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (
+        isNonAnonymousAuth() &&
+        matchesAuthUid(request.resource.data) &&
+        request.resource.data.get('status', 'open') is string &&
+        request.resource.data.get('status', 'open').lower() == 'open'
+      );
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    match /{path=**}/support_tickets/{ticketId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (
+        isNonAnonymousAuth() &&
+        matchesAuthUid(request.resource.data) &&
+        request.resource.data.get('status', 'open') is string &&
+        request.resource.data.get('status', 'open').lower() == 'open'
+      );
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    match /{path=**}/tickets/{ticketId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (
+        isNonAnonymousAuth() &&
+        matchesAuthUid(request.resource.data) &&
+        request.resource.data.get('status', 'open') is string &&
+        request.resource.data.get('status', 'open').lower() == 'open'
+      );
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // 19. Audit Logs (Immutable)
+    // ===============================================================
+    match /auditLogs/{auditId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    // ===============================================================
+    // 20. Dynamic App Content (Support & Policies)
+    // ===============================================================
+    match /app_content/{contentId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /appContent/{contentId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /support_items/{itemId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /supportItems/{itemId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /social_channels/{channelId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /socialChannels/{channelId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /legal_policies/{policyId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /legalPolicies/{policyId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    // ===============================================================
+    // 21. Social Media / Follow & Earn Tasks & Claims
+    // ===============================================================
+    match /socialTasks/{taskId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /social_tasks/{taskId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /social_links/{taskId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /{path=**}/socialClaims/{claimId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
+      allow update, delete: if isAdmin();
+    }
+
+    match /social_claims/{claimId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
+      allow update, delete: if isAdmin();
+    }
+
+    match /{path=**}/social_task_claims/{claimId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
+      allow update, delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 22. Promo Codes & Redemptions
+    // ===============================================================
+    match /promoCodes/{promoId} {
+      allow get, list: if true;
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || (
+        isSignedIn() &&
+        request.resource.data.get('rewardAmount', 0) == resource.data.get('rewardAmount', 0) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'code',
+          'normalizedCode',
+          'redemptionCount',
+          'usedCount',
+          'totalRewardDistributed',
+          'remainingUses',
+          'usesLeft',
+          'lastRedeemedAt',
+          'lastRedeemedBy',
+          'redeemedBy',
+          'usedBy',
+          'redeemedUsers',
+          'claimedBy',
+          'claimedUsers',
+          'userIds',
+          'updatedBy',
+          'status',
+          'updatedAt'
+        ])
+      );
+
+      match /{subcollection}/{docId} {
+        allow read: if isSignedIn();
+        allow create, update: if isAdmin() || (
+          isSignedIn() && (
+            docId == request.auth.uid ||
+            docId.matches('.*' + request.auth.uid + '.*') ||
+            matchesAuthUid(request.resource.data)
+          )
+        );
+        allow delete: if isAdmin();
+      }
+    }
+
+    match /promo_codes/{promoId} {
+      allow get, list: if true;
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || (
+        isSignedIn() &&
+        request.resource.data.get('rewardAmount', 0) == resource.data.get('rewardAmount', 0) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'code',
+          'normalizedCode',
+          'redemptionCount',
+          'usedCount',
+          'totalRewardDistributed',
+          'remainingUses',
+          'usesLeft',
+          'lastRedeemedAt',
+          'lastRedeemedBy',
+          'redeemedBy',
+          'usedBy',
+          'redeemedUsers',
+          'claimedBy',
+          'claimedUsers',
+          'userIds',
+          'updatedBy',
+          'status',
+          'updatedAt'
+        ])
+      );
+
+      match /{subcollection}/{docId} {
+        allow read: if isSignedIn();
+        allow create, update: if isAdmin() || (
+          isSignedIn() && (
+            docId == request.auth.uid ||
+            docId.matches('.*' + request.auth.uid + '.*') ||
+            matchesAuthUid(request.resource.data)
+          )
+        );
+        allow delete: if isAdmin();
+      }
+    }
+
+    match /{path=**}/promoRedemptions/{redemptionId} {
+      allow read: if isSignedIn();
+      allow create, update: if isAdmin() || (
+        isSignedIn() && (
+          redemptionId == request.auth.uid ||
+          redemptionId.matches('.*' + request.auth.uid + '.*') ||
+          matchesAuthUid(request.resource.data)
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /promo_redemptions/{redemptionId} {
+      allow read: if isSignedIn();
+      allow create, update: if isAdmin() || (
+        isSignedIn() && (
+          redemptionId == request.auth.uid ||
+          redemptionId.matches('.*' + request.auth.uid + '.*') ||
+          matchesAuthUid(request.resource.data)
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /promoUserUsage/{usageId} {
+      allow read: if isSignedIn();
+      allow create, update: if isAdmin() || (
+        isSignedIn() && (
+          usageId == request.auth.uid ||
+          usageId.matches('.*' + request.auth.uid + '.*') ||
+          matchesAuthUid(request.resource.data)
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /promoClaims/{claimId} {
+      allow read: if isSignedIn();
+      allow create, update: if isAdmin() || (
+        isSignedIn() && (
+          claimId == request.auth.uid ||
+          claimId.matches('.*' + request.auth.uid + '.*') ||
+          matchesAuthUid(request.resource.data)
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /promo_claims/{claimId} {
+      allow read: if isSignedIn();
+      allow create, update: if isAdmin() || (
+        isSignedIn() && (
+          claimId == request.auth.uid ||
+          claimId.matches('.*' + request.auth.uid + '.*') ||
+          matchesAuthUid(request.resource.data)
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /redeemedPromoCodes/{docId} {
+      allow read: if isSignedIn();
+      allow create, update: if isAdmin() || (
+        isSignedIn() && (
+          docId == request.auth.uid ||
+          docId.matches('.*' + request.auth.uid + '.*') ||
+          matchesAuthUid(request.resource.data)
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 23. Daily Spin & Win Collections
+    // ===============================================================
+    match /spinConfig/{docId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /spin_config/{docId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /spinRewards/{rewardId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /spin_rewards/{rewardId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /userDailySpins/{docId} {
+      allow get: if isAdmin() || (
+        isSignedIn() && (
+          resource == null ||
+          docId.matches('^' + request.auth.uid + '_.*') ||
+          matchesAuthUid(resource.data)
+        )
+      );
+      allow list: if isAdmin() || (
+        isSignedIn() && (
+          docId.matches('^' + request.auth.uid + '_.*') ||
+          matchesAuthUid(resource.data)
+        )
+      );
+      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
+      allow update: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow delete: if isAdmin();
+    }
+
+    match /user_daily_spins/{docId} {
+      allow get: if isAdmin() || (
+        isSignedIn() && (
+          resource == null ||
+          docId.matches('^' + request.auth.uid + '_.*') ||
+          matchesAuthUid(resource.data)
+        )
+      );
+      allow list: if isAdmin() || (
+        isSignedIn() && (
+          docId.matches('^' + request.auth.uid + '_.*') ||
+          matchesAuthUid(resource.data)
+        )
+      );
+      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
+      allow update: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow delete: if isAdmin();
+    }
+
+    match /spinSessions/{sessionId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
+      allow update: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow delete: if isAdmin();
+    }
+
+    match /spin_sessions/{sessionId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
+      allow update: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow delete: if isAdmin();
+    }
+
+    match /{path=**}/spinHistory/{spinId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
+      allow update, delete: if isAdmin();
+    }
+
+    match /spin_history/{spinId} {
+      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
+      allow update, delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 24. Home Carousel & Slide Banners (banners, slideBanners, slide_banners)
+    // ===============================================================
+    match /banners/{bannerId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /slideBanners/{bannerId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /slide_banners/{bannerId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /homeBanners/{bannerId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /home_banners/{bannerId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    // ===============================================================
+    // 25. Telegram Channel Settings & Promo Code Announcements
+    // ===============================================================
+    match /telegramPromoSettings/{configId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /telegram_promo_settings/{configId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /promoAnnouncements/{announcementId} {
+      allow get: if isAdmin() || (resource != null && resource.data.get('isActive', false) == true);
+      allow list: if isAdmin() || resource.data.get('isActive', false) == true;
+      allow write: if isAdmin();
+    }
+
+    match /promo_announcements/{announcementId} {
+      allow get: if isAdmin() || (resource != null && resource.data.get('isActive', false) == true);
+      allow list: if isAdmin() || resource.data.get('isActive', false) == true;
+      allow write: if isAdmin();
+    }
+
+    // ===============================================================
+    // 26. Google AdMob Monetization Settings
+    // ===============================================================
+    match /admobConfig/{configId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    match /admob_config/{configId} {
+      allow get, list: if true;
+      allow write: if isAdmin();
+    }
+
+    // ===============================================================
+    // 27. DPDP Privacy & Data Requests Management
+    // ===============================================================
+    match /dataRequests/{requestId} {
+      allow get: if hasPrivacyPermission('privacy_view') || (
+        isSignedIn() && (resource == null || matchesAuthUid(resource.data))
+      );
+      allow list: if hasPrivacyPermission('privacy_view') || (
+        isSignedIn() && matchesAuthUid(resource.data)
+      );
+      allow create: if isSignedIn() &&
+        request.resource.data.get('userId', '') == request.auth.uid &&
+        request.resource.data.get('status', '') == 'pending' &&
+        request.resource.data.get('requestType', '') in ['ACCESS', 'CORRECTION', 'DELETION'] &&
+        !request.resource.data.keys().hasAny([
+          'assignedAdmin',
+          'assignedAdminUid',
+          'completedAt',
+          'exportToken',
+          'password',
+          'secret'
+        ]) &&
+        request.resource.data.get('description', '').size() <= 2000;
+      allow update: if hasPrivacyPermission('privacy_process') &&
+        request.resource.data.get('userId', '') == resource.data.get('userId', '') &&
+        request.resource.data.get('requestType', '') == resource.data.get('requestType', '') &&
+        !(
+          resource.data.get('requestType', '') == 'DELETION' &&
+          request.resource.data.get('status', '') == 'completed' &&
+          !hasPrivacyPermission('privacy_delete')
+        );
+      allow delete: if false;
+    }
+
+    match /consents/{consentId} {
+      allow get: if hasPrivacyPermission('privacy_view') || (
+        isSignedIn() && (resource == null || matchesAuthUid(resource.data))
+      );
+      allow list: if hasPrivacyPermission('privacy_view') || (
+        isSignedIn() && matchesAuthUid(resource.data)
+      );
+      // Users manage their own consent; admins have read-only oversight and cannot forge consent for others
+      allow create: if isSignedIn() &&
+        request.resource.data.get('userId', '') == request.auth.uid &&
+        request.resource.data.get('consentVersion', '').size() <= 64;
+      allow update: if isSignedIn() &&
+        resource.data.get('userId', '') == request.auth.uid &&
+        request.resource.data.get('userId', '') == request.auth.uid &&
+        request.resource.data.get('consentVersion', '').size() <= 64;
+      allow delete: if false;
+    }
+
+    match /privacyAuditLogs/{logId} {
+      allow get, list: if hasPrivacyPermission('privacy_view');
+      allow create: if hasPrivacyPermission('privacy_view') &&
+        request.resource.data.get('adminId', '') == request.auth.uid &&
+        request.resource.data.get('action', '') is string &&
+        request.resource.data.get('action', '').size() > 0 &&
+        request.resource.data.get('action', '').size() <= 64 &&
+        !request.resource.data.keys().hasAny([
+          'password',
+          'passwordHash',
+          'secret',
+          'apiToken',
+          'privateKey'
+        ]);
+      allow update, delete: if false;
+    }
+
+    match /privacyCmsPages/{pageId} {
+      allow get: if (
+        resource == null || resource.data.get('status', 'draft') == 'published'
+      ) || hasPrivacyPermission('privacy_view');
+      allow list: if resource.data.get('status', 'draft') == 'published' || hasPrivacyPermission('privacy_view');
+      allow create, update: if hasPrivacyPermission('privacy_process') &&
+        request.resource.data.get('title', '').size() <= 200 &&
+        request.resource.data.get('content', '').size() <= 60000;
+      allow delete: if false;
+    }
+
+    // Export staging documents are strictly backend-only
+    match /privacyExports/{exportId} {
+      allow read, write: if false;
+    }
+  }
+}

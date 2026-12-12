@@ -1,0 +1,19 @@
+{
+  "name": "moinbattle-lumoupi-functions",
+  "description": "MOIN BATTLE Firebase Cloud Functions (asia-south1) for Lumoupi UPI Gateway",
+  "engines": {
+    "node": "20"
+  },
+  "main": "lib/index.js",
+  "scripts": {
+    "build": "tsc",
+    "deploy": "firebase deploy --only functions --project moinbattle"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.0",
+    "firebase-functions": "^6.0.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  }
+}
