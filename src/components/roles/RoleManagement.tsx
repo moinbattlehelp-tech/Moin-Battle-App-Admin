@@ -286,16 +286,18 @@ export const RoleManagement: React.FC<RoleManagementProps> = ({
     setEditAdmin(admin);
     setEditRole(admin.role || 'staff');
     setEditPerms(Array.isArray(admin.permissions) ? [...admin.permissions] : []);
-    setEditTwoStepCode(admin.twoStepCode || 'Kajal');
+    // Leave blank unless rotating the staff member's server-hashed 2-Step Verification secret
+    setEditTwoStepCode('');
   };
 
-  // Save updated permissions & 2-Step Verification Code
+  // Save updated permissions & optional rotated 2-Step Verification Code (hashed server-side)
   const handleSaveEditPermissions = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editAdmin) return;
 
-    if (!editTwoStepCode.trim()) {
-      showError('Please enter a 2-Step Verification Code for this staff member.');
+    const trimmedCode = editTwoStepCode.trim();
+    if (trimmedCode && trimmedCode.length < 6) {
+      showError('New 2-Step Verification Code must be at least 6 characters.');
       return;
     }
 
@@ -307,10 +309,15 @@ export const RoleManagement: React.FC<RoleManagementProps> = ({
     setIsSavingEdit(true);
     try {
       const finalPerms = editRole === 'super_admin' ? ['all'] : editPerms;
-      await updateStaffPermissions(editAdmin.uid, editRole, finalPerms, editTwoStepCode.trim());
+      await updateStaffPermissions(editAdmin.uid, editRole, finalPerms, trimmedCode || undefined);
       
-      showToast(`Permissions & 2-Step Code updated for ${editAdmin.email}!`);
+      showToast(
+        trimmedCode
+          ? `Permissions & server-hashed 2-Step secret updated for ${editAdmin.email}!`
+          : `Permissions updated for ${editAdmin.email}!`
+      );
       setEditAdmin(null);
+      setEditTwoStepCode('');
       onRefreshAdmins();
     } catch (err) {
       showError(`Failed to update permissions: ${err instanceof Error ? err.message : String(err)}`);
@@ -327,8 +334,8 @@ export const RoleManagement: React.FC<RoleManagementProps> = ({
       return;
     }
 
-    if (!newAdminTwoStepCode.trim()) {
-      showError('Please create a 2-Step Verification Code for this staff member.');
+    if (newAdminTwoStepCode.trim().length < 6) {
+      showError('Please create a 2-Step Verification Code of at least 6 characters for this staff member.');
       return;
     }
 
@@ -360,7 +367,7 @@ export const RoleManagement: React.FC<RoleManagementProps> = ({
       setNewAdminUid('');
       setNewAdminTwoStepCode('');
       setSelectedPerms([]);
-      showToast(`Staff member ${adminData.email} provisioned with 2-Step Code "${adminData.twoStepCode}"!`);
+      showToast(`Staff member ${adminData.email} provisioned with a server-hashed 2-Step Verification secret!`);
       onRefreshAdmins();
     } catch (err) {
       showError(`Error provisioning admin: ${err instanceof Error ? err.message : String(err)}`);
@@ -580,7 +587,7 @@ export const RoleManagement: React.FC<RoleManagementProps> = ({
                         {isSuperAdmin && (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[10px] font-bold">
                             <KeyRound className="w-3 h-3 text-emerald-400" />
-                            <span>2-Step Code: <strong className="text-white">{adm?.twoStepCode || 'Kajal'}</strong></span>
+                            <span>2-Step Secret: <strong className="text-white">Server-Hashed</strong></span>
                           </span>
                         )}
                       </div>
@@ -974,7 +981,7 @@ export const RoleManagement: React.FC<RoleManagementProps> = ({
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label className="block text-[11px] font-bold text-emerald-400 uppercase tracking-wider">
-                    Staff 2-Step Verification Code *
+                    Rotate Staff 2-Step Verification Code (Optional)
                   </label>
                   <button
                     type="button"
@@ -989,16 +996,15 @@ export const RoleManagement: React.FC<RoleManagementProps> = ({
                     <KeyRound className="w-3.5 h-3.5" />
                   </div>
                   <input
-                    type="text"
+                    type="password"
                     value={editTwoStepCode}
                     onChange={(e) => setEditTwoStepCode(e.target.value)}
-                    placeholder="Enter 2-step verification code for this staff member"
+                    placeholder="Leave blank to keep existing server-hashed secret (min 6 chars to rotate)"
                     className="w-full pl-8 pr-3 py-2 bg-[#090c13] border border-emerald-500/40 rounded-xl text-xs font-bold text-white focus:outline-none focus:border-emerald-500"
-                    required
                   />
                 </div>
                 <p className="text-[10px] text-slate-400 mt-1">
-                  Is staff member ko login karte waqt yahi 2-Step Verification Code dalna hoga.
+                  Entered code is hashed securely on the server (scrypt) and never stored in plaintext.
                 </p>
               </div>
 

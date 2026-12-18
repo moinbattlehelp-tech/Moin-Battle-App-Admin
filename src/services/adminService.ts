@@ -24,6 +24,7 @@ import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage
 import { handleFirestoreError, OperationType } from '../firebase/errors';
 import { resolveHttpsQrCodeUrl, verifyHttpsImageUrlLoads } from '../utils/qrUploadUtils';
 import { aggregateCumulativeLeaderboard, isTestOrDummyRecord } from '../utils/leaderboardUtils';
+import { buildAdminApiHeaders, notifyTwoStepSessionExpired } from './adminSessionClient';
 import { 
   AdminUser, 
   AdminRole,
@@ -154,6 +155,10 @@ export function isFirestorePermissionError(err: unknown): boolean {
 export function formatUserFacingError(err: unknown): string {
   if (!err) return 'An unexpected error occurred.';
   const str = err instanceof Error ? err.message : String(err);
+  const lower = str.toLowerCase();
+  if (lower.includes('quota exceeded') || lower.includes('resource-exhausted')) {
+    return 'Firestore daily quota exceeded. Free-tier quota resets tomorrow at midnight Pacific time.';
+  }
   if (isFirestorePermissionError(str)) {
     return auth.currentUser
       ? `Permission denied by Firestore rules for ${auth.currentUser.email || auth.currentUser.uid}. Ensure your Admin account is active in admins/adminUsers.`
@@ -163,6 +168,10 @@ export function formatUserFacingError(err: unknown): string {
     const parsed = JSON.parse(str);
     if (parsed && typeof parsed === 'object') {
       if (parsed.error && typeof parsed.error === 'string') {
+        const parsedLower = parsed.error.toLowerCase();
+        if (parsedLower.includes('quota exceeded') || parsedLower.includes('resource-exhausted')) {
+          return 'Firestore daily quota exceeded. Free-tier quota resets tomorrow at midnight Pacific time.';
+        }
         if (isFirestorePermissionError(parsed.error)) {
           return auth.currentUser
             ? `Permission denied by Firestore rules for ${auth.currentUser.email || auth.currentUser.uid}. Ensure your Admin account is active in admins/adminUsers.`
@@ -211,24 +220,38 @@ export async function getAdminProfile(uid: string): Promise<AdminUser | null> {
       role: merged.role || 'admin',
       active: merged.active !== false,
       permissions: Array.isArray(merged.permissions) ? merged.permissions : ['all'],
-      twoStepCode: typeof merged.twoStepCode === 'string' && merged.twoStepCode.trim()
-        ? merged.twoStepCode.trim()
-        : (typeof adminUsersData?.twoStepCode === 'string' && adminUsersData.twoStepCode.trim()
-          ? adminUsersData.twoStepCode.trim()
-          : undefined),
       createdAt: merged.createdAt || new Date().toISOString(),
-      ...merged
+      ...merged,
+      // Never expose plaintext 2-step codes on client profiles
+      twoStepCode: undefined
     } as AdminUser;
   }
 
   return null;
 }
 
+export async function setStaffTwoStepCodeServer(targetUid: string, plainCode: string): Promise<void> {
+  const currentUser = requireAuthenticatedAdmin('setting staff 2-Step Verification secret');
+  const token = await currentUser.getIdToken();
+  const resp = await fetch(`/api/admin/staff/${encodeURIComponent(targetUid)}/two-step`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildAdminApiHeaders(token, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ code: plainCode })
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    if (resp.status === 403 && data?.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+      notifyTwoStepSessionExpired();
+    }
+    throw new Error(data?.message || `Failed to save staff 2-Step secret (HTTP ${resp.status}).`);
+  }
+}
+
 export async function bootstrapSuperAdmin(user: {
   uid: string;
   email: string;
   displayName?: string | null;
-  twoStepCode?: string;
 }): Promise<AdminUser> {
   const nowIso = new Date().toISOString();
   const adminData: AdminUser & Record<string, any> = {
@@ -246,9 +269,6 @@ export async function bootstrapSuperAdmin(user: {
     createdAt: nowIso,
     updatedAt: nowIso
   };
-  if (user.twoStepCode && user.twoStepCode.trim()) {
-    adminData.twoStepCode = user.twoStepCode.trim();
-  }
 
   // 1. Provision in adminUsers collection
   try {
@@ -289,8 +309,9 @@ export async function bootstrapSuperAdmin(user: {
 export async function provisionStaffAdmin(adminData: AdminUser): Promise<void> {
   requireAuthenticatedAdmin('provisioning staff admin');
   const path = 'admins';
+  const { twoStepCode: _stripPlainCode, ...safeAdminData } = adminData;
   const enrichedData = {
-    ...adminData,
+    ...safeAdminData,
     id: adminData.uid,
     active: adminData.active !== false,
     isActive: adminData.active !== false,
@@ -301,15 +322,18 @@ export async function provisionStaffAdmin(adminData: AdminUser): Promise<void> {
   try {
     await setDoc(doc(db, path, adminData.uid), enrichedData, { merge: true });
     await setDoc(doc(db, 'adminUsers', adminData.uid), enrichedData, { merge: true }).catch(() => {});
-    await logAdminAction(
-      'PROVISION_STAFF_ROLE',
-      'admins',
-      adminData.uid,
-      `Provisioned ${adminData.email} with 2-Step Verification Code & ${adminData.permissions.length} features: ${adminData.permissions.join(', ')}`
-    );
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `${path}/${adminData.uid}`);
   }
+  if (typeof _stripPlainCode === 'string' && _stripPlainCode.trim()) {
+    await setStaffTwoStepCodeServer(adminData.uid, _stripPlainCode.trim());
+  }
+  await logAdminAction(
+    'PROVISION_STAFF_ROLE',
+    'admins',
+    adminData.uid,
+    `Provisioned ${adminData.email} with ${adminData.permissions.length} features: ${adminData.permissions.join(', ')}`
+  );
 }
 
 export async function toggleAdminActiveStatus(adminUid: string, active: boolean): Promise<void> {
@@ -352,24 +376,26 @@ export async function updateStaffPermissions(
 ): Promise<void> {
   requireAuthenticatedAdmin('updating staff permissions');
   const path = 'admins';
+  let prevData: Record<string, any> = {};
   try {
     const adminRef = doc(db, path, adminUid);
     const snap = await getDoc(adminRef);
-    const prevData = snap.exists() ? snap.data() : {};
+    prevData = snap.exists() ? snap.data() : {};
     const updates: Record<string, any> = {
       role,
       permissions,
+      twoStepCode: deleteField(),
       updatedAt: new Date().toISOString()
     };
-    if (typeof twoStepCode === 'string' && twoStepCode.trim()) {
-      updates.twoStepCode = twoStepCode.trim();
-    }
     await setDoc(adminRef, updates, { merge: true });
     await setDoc(doc(db, 'adminUsers', adminUid), updates, { merge: true }).catch(() => {});
-    await logAdminAction('UPDATE_STAFF_PERMISSIONS', 'admins', adminUid, `Updated permissions/2-Step code for ${prevData.email || adminUid} to: ${permissions.join(', ')}`, prevData, updates);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `${path}/${adminUid}`);
   }
+  if (typeof twoStepCode === 'string' && twoStepCode.trim()) {
+    await setStaffTwoStepCodeServer(adminUid, twoStepCode.trim());
+  }
+  await logAdminAction('UPDATE_STAFF_PERMISSIONS', 'admins', adminUid, `Updated permissions for ${prevData.email || adminUid} to: ${permissions.join(', ')}`, prevData, { role, permissions });
 }
 
 // ----------------- USER MANAGEMENT -----------------
@@ -790,7 +816,8 @@ export async function fetchSupplementalUserActivity(
     const token = await auth.currentUser?.getIdToken().catch(() => undefined);
     if (token) {
       const resp = await fetch('/api/admin/users-activity', {
-        headers: { Authorization: `Bearer ${token}` }
+        credentials: 'include',
+        headers: buildAdminApiHeaders(token)
       });
       if (resp.ok) {
         const json = await resp.json();
@@ -1301,8 +1328,12 @@ export function normalizeTournamentDoc(id: string, raw: Record<string, any> = {}
     scheduledTime: `${matchDate} ${matchTime}`,
     entryFee,
     prizePool,
-    booyahPrize: booyahPrizeEnabled ? (booyahPrize || (isClashOrLone ? prizePool : 0)) : 0,
+    booyahPrize: booyahPrizeEnabled
+      ? (raw.booyahPrizeMode === 'per_winner' ? booyahPrize : (booyahPrize || (isClashOrLone ? prizePool : 0)))
+      : 0,
     booyahPrizeEnabled,
+    booyahPrizeMode: raw.booyahPrizeMode === 'per_winner' ? 'per_winner' : raw.booyahPrizeMode === 'total_team' ? 'total_team' : undefined,
+    platformChargePerUser: raw.platformChargePerUser !== undefined ? Math.max(0, Number(raw.platformChargePerUser) || 0) : undefined,
     perKillReward,
     totalSlots,
     registeredCount,
@@ -1532,6 +1563,10 @@ export async function createTournament(tournament: Omit<Tournament, 'id' | 'crea
       : Number(tournament.booyahPrize) > 0,
     booyahPrize: tournament.booyahPrizeEnabled === false ? 0 : Math.max(0, Number(tournament.booyahPrize) || 0),
     booyah_prize: tournament.booyahPrizeEnabled === false ? 0 : Math.max(0, Number(tournament.booyahPrize) || 0),
+    ...(tournament.booyahPrizeMode ? { booyahPrizeMode: tournament.booyahPrizeMode } : {}),
+    ...(tournament.platformChargePerUser !== undefined
+      ? { platformChargePerUser: Math.max(0, Number(tournament.platformChargePerUser) || 0) }
+      : {}),
 
     // Map
     mapName: tournament.mapName || tournament.map || 'Bermuda',
@@ -1733,6 +1768,12 @@ export async function updateTournament(id: string, updates: Partial<Tournament>,
       const booyahVal = updates.booyahPrizeEnabled === false ? 0 : Math.max(0, Number(updates.booyahPrize) || 0);
       finalUpdates.booyahPrize = booyahVal;
       finalUpdates.booyah_prize = booyahVal;
+    }
+    if (updates.booyahPrizeMode !== undefined) {
+      finalUpdates.booyahPrizeMode = updates.booyahPrizeMode;
+    }
+    if (updates.platformChargePerUser !== undefined) {
+      finalUpdates.platformChargePerUser = Math.max(0, Number(updates.platformChargePerUser) || 0);
     }
 
     // Dual-update schedule and timestamp
@@ -2358,13 +2399,39 @@ export async function getTournamentRoom(tournamentId: string): Promise<Tournamen
     if (snap.exists()) {
       return snap.data() as TournamentRoom;
     }
+  } catch (roomErr) {
+    console.warn(`[getTournamentRoom] Fallback after ${path}/${tournamentId} read warning:`, roomErr);
+  }
+
+  try {
     const altSnap = await getDoc(doc(db, 'roomCredentials', tournamentId)).catch(() => null);
     if (altSnap && altSnap.exists()) {
       return altSnap.data() as TournamentRoom;
     }
+
+    const tournSnap = await getDoc(doc(db, 'tournaments', tournamentId)).catch(() => null);
+    if (tournSnap && tournSnap.exists()) {
+      const td = tournSnap.data() || {};
+      const roomId = String(td.roomId || td.room_id || '').trim();
+      const roomPassword = String(td.roomPassword || td.room_password || '').trim();
+      const isReleased = Boolean(td.isRoomReleased || td.roomReleased || td.isReleased);
+      if (roomId || roomPassword || isReleased) {
+        return {
+          tournamentId,
+          roomId,
+          roomPassword,
+          isReleased,
+          releaseDateTime: String(td.roomReleaseTime || td.releaseDateTime || ''),
+          matchStartTime: `${td.matchDate || ''} ${td.matchTime || ''}`.trim(),
+          updatedBy: String(td.updatedBy || 'admin'),
+          updatedAt: String(td.updatedAt || '')
+        };
+      }
+    }
     return null;
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, `${path}/${tournamentId}`);
+    return null;
   }
 }
 
@@ -2386,8 +2453,8 @@ export async function saveTournamentRoom(room: TournamentRoom): Promise<void> {
   }
 
   try {
-    const prevSnap = await getDoc(doc(db, path, room.tournamentId));
-    const prevData = prevSnap.data() || {};
+    const prevSnap = await getDoc(doc(db, path, room.tournamentId)).catch(() => null);
+    const prevData = prevSnap && prevSnap.exists() ? (prevSnap.data() || {}) : {};
     const nowIso = new Date().toISOString();
 
     const data: TournamentRoom & Record<string, any> = {
@@ -2406,12 +2473,19 @@ export async function saveTournamentRoom(room: TournamentRoom): Promise<void> {
     };
 
     // 1. Save to tournamentRooms/{tournamentId} (and optionally roomCredentials if permitted)
-    await setDoc(doc(db, path, room.tournamentId), data, { merge: true });
+    let roomDocError: unknown = null;
+    try {
+      await setDoc(doc(db, path, room.tournamentId), data, { merge: true });
+    } catch (err) {
+      roomDocError = err;
+      console.warn(`[saveTournamentRoom] ${path}/${room.tournamentId} write warning:`, err);
+    }
     await setDoc(doc(db, 'roomCredentials', room.tournamentId), data, { merge: true }).catch(() => {});
 
     // 2. Update the tournament document for the User App
     // Before release: keep credentials hidden on the public tournament doc
     // After release: publish Room ID & Password and transition match to LIVE
+    let tournamentUpdated = false;
     try {
       const tournRef = doc(db, 'tournaments', room.tournamentId);
       const tournSnap = await getDoc(tournRef);
@@ -2442,8 +2516,13 @@ export async function saveTournamentRoom(room: TournamentRoom): Promise<void> {
       }
 
       await updateDoc(tournRef, tournamentUpdates);
+      tournamentUpdated = true;
     } catch (e) {
       console.warn('Direct tournament room credentials update:', e);
+    }
+
+    if (roomDocError && !tournamentUpdated) {
+      throw roomDocError;
     }
 
     await logAdminAction(
@@ -2542,7 +2621,14 @@ export function normalizeTransactionDoc(id: string, raw: Record<string, any> = {
     transactionType = 'Entry Fee';
   } else if (lowerType.includes('promo') || lowerType.includes('coupon') || rawContext.includes('promo code')) {
     transactionType = 'Promo Code Reward';
-  } else if (lowerType.includes('deposit') || lowerType.includes('add_money') || lowerType.includes('recharge')) {
+  } else if (
+    lowerType.includes('deposit') ||
+    lowerType.includes('add_money') ||
+    lowerType.includes('recharge') ||
+    rawContext.includes('manual upi') ||
+    rawContext.includes('manual_upi') ||
+    rawContext.includes('lumoupi')
+  ) {
     transactionType = 'Deposit';
   } else if (lowerType.includes('kill')) {
     transactionType = 'Kill Reward';
@@ -2560,6 +2646,8 @@ export function normalizeTransactionDoc(id: string, raw: Record<string, any> = {
     else if (typeof rawTs === 'string') timestamp = rawTs;
   }
 
+  const rawRelated = raw.relatedId || raw.depositId || raw.deposit_id || raw.orderId || raw.order_id;
+
   return {
     id,
     transactionId: String(raw.transactionId || raw.txnId || raw.id || id),
@@ -2571,11 +2659,140 @@ export function normalizeTransactionDoc(id: string, raw: Record<string, any> = {
     previousBalance: Number(raw.previousBalance ?? raw.prevBalance ?? 0) || 0,
     newBalance: Number(raw.newBalance ?? raw.balanceAfter ?? raw.amount ?? 0) || 0,
     status: (raw.status === 'pending' || raw.status === 'failed' || raw.status === 'reversed') ? raw.status : 'successful',
-    reference: String(raw.reference || raw.description || raw.note || raw.title || transactionType),
-    relatedId: raw.relatedId ? String(raw.relatedId) : undefined,
+    reference: String(raw.reference || raw.description || raw.note || raw.title || raw.utrNumber || raw.utr || transactionType),
+    relatedId: rawRelated ? String(rawRelated) : undefined,
     createdBy: raw.createdBy ? String(raw.createdBy) : undefined,
     timestamp
   };
+}
+
+function extractCanonicalDepositUtr(reference: string): string {
+  const ref = String(reference || '').trim();
+  if (!ref) return '';
+
+  // Matches "Manual UPI • UTR 123456789012", "UTR: 123456789012", "UTR #123456", etc.
+  const labeledMatch = ref.match(/\butr\b\s*[:#\-•·]?\s*([a-z0-9]{4,40})/i);
+  if (labeledMatch && labeledMatch[1]) {
+    const cleaned = labeledMatch[1].toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (cleaned && cleaned !== 'PENDING' && cleaned !== 'PENDINGPAYMENT' && cleaned !== 'NONE') {
+      return cleaned;
+    }
+  }
+
+  // Matches raw alphanumeric UTR stored directly in reference (e.g. "432198765432")
+  const compact = ref.replace(/\s+/g, '');
+  if (/^[a-z0-9]{6,40}$/i.test(compact) && /\d/.test(compact)) {
+    const cleaned = compact.toUpperCase();
+    if (cleaned !== 'PENDINGPAYMENT') {
+      return cleaned;
+    }
+  }
+
+  return '';
+}
+
+function isDepositDuplicateCandidate(txn: Transaction): boolean {
+  if (txn.transactionType === 'Deposit') return true;
+  const refLower = String(txn.reference || '').toLowerCase();
+  return refLower.includes('manual upi') || refLower.includes('utr');
+}
+
+function scoreDepositTxn(txn: Transaction): number {
+  let score = 0;
+  if (txn.status === 'successful') score += 100;
+  else if (txn.status === 'pending') score += 20;
+  if (String(txn.id || '').startsWith('txn_dep_')) score += 30;
+  if (Number(txn.previousBalance || 0) > 0 || Number(txn.newBalance || 0) > 0) score += 10;
+  if (txn.relatedId) score += 5;
+  if (String(txn.reference || '').toLowerCase().includes('manual upi')) score += 2;
+  return score;
+}
+
+/**
+ * Deduplicates duplicate Manual UPI / Deposit ledger entries (e.g., when both the User App
+ * and Admin Panel write separate transaction records for the same depositId or UTR).
+ */
+export function deduplicateDepositTransactions(
+  list: Transaction[],
+  options?: { singleUserScope?: boolean }
+): Transaction[] {
+  const result: Transaction[] = [];
+  const keyToIndex = new Map<string, number>();
+
+  for (const txn of list) {
+    if (!isDepositDuplicateCandidate(txn)) {
+      result.push(txn);
+      continue;
+    }
+
+    const ownerKey = options?.singleUserScope
+      ? 'single_user'
+      : String(txn.userId || txn.userEmail || '').trim().toLowerCase();
+    const amountPaise = Math.round(Math.abs(Number(txn.amount || 0)) * 100);
+    const utr = extractCanonicalDepositUtr(txn.reference || '');
+    const derivedDepId = String(txn.id || '').startsWith('txn_dep_')
+      ? String(txn.id).slice('txn_dep_'.length).trim()
+      : '';
+    const relId = String(txn.relatedId || derivedDepId || '').trim();
+    const refNorm = String(txn.reference || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+    const keys: string[] = [];
+    if (relId) {
+      keys.push(`rel:${ownerKey}:${relId}`);
+    }
+    if (utr) {
+      keys.push(`utr:${ownerKey}:${utr}:${amountPaise}`);
+    }
+    if (refNorm.includes('manual upi') && refNorm.includes('utr')) {
+      keys.push(`ref:${ownerKey}:${refNorm}:${amountPaise}`);
+    }
+
+    let existingIndex: number | undefined;
+    for (const k of keys) {
+      const idx = keyToIndex.get(k);
+      if (idx !== undefined) {
+        existingIndex = idx;
+        break;
+      }
+    }
+
+    if (existingIndex === undefined) {
+      const newIdx = result.length;
+      result.push(txn);
+      for (const k of keys) {
+        keyToIndex.set(k, newIdx);
+      }
+    } else {
+      const existing = result[existingIndex];
+      const keepNew = scoreDepositTxn(txn) > scoreDepositTxn(existing);
+      const primary = keepNew ? txn : existing;
+      const secondary = keepNew ? existing : txn;
+
+      // Prefer the human-readable "Manual UPI • UTR ..." reference when one record only stores raw digits
+      const primaryRef = String(primary.reference || '').trim();
+      const secondaryRef = String(secondary.reference || '').trim();
+      const bestRef =
+        primaryRef.toLowerCase().includes('manual upi')
+          ? primaryRef
+          : secondaryRef.toLowerCase().includes('manual upi')
+          ? secondaryRef
+          : primaryRef || secondaryRef;
+
+      result[existingIndex] = {
+        ...primary,
+        reference: bestRef,
+        relatedId: primary.relatedId || secondary.relatedId,
+        userEmail: primary.userEmail || secondary.userEmail,
+        timestamp: primary.timestamp || secondary.timestamp
+      };
+
+      for (const k of keys) {
+        keyToIndex.set(k, existingIndex);
+      }
+    }
+  }
+
+  return result;
 }
 
 export async function fetchTransactions(): Promise<Transaction[]> {
@@ -2583,7 +2800,8 @@ export async function fetchTransactions(): Promise<Transaction[]> {
   try {
     const snap = await getDocs(collection(db, path));
     const list = snap.docs.map(d => normalizeTransactionDoc(d.id, d.data()));
-    return list.sort((a, b) => (new Date(b.timestamp || 0).getTime() || 0) - (new Date(a.timestamp || 0).getTime() || 0));
+    const sorted = list.sort((a, b) => (new Date(b.timestamp || 0).getTime() || 0) - (new Date(a.timestamp || 0).getTime() || 0));
+    return deduplicateDepositTransactions(sorted);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -3147,16 +3365,26 @@ export async function approveDepositRequest(depositId: string, adminRemark: stri
   // 1. Trusted server-side atomic deposit approval (enforces RBAC + double-credit protection)
   try {
     if (token) {
-      const resp = await fetch(`/api/deposits/${encodeURIComponent(depositId)}/approve`, {
+      const approveUrl = depositId.includes('/')
+        ? '/api/deposits/approve'
+        : `/api/deposits/${encodeURIComponent(depositId)}/approve`;
+      const resp = await fetch(approveUrl, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ adminRemark: cleanRemark })
+        credentials: 'include',
+        headers: buildAdminApiHeaders(token, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ depositId, adminRemark: cleanRemark })
       });
 
-      const payload = await resp.json().catch(() => ({}));
+      const rawText = await resp.text().catch(() => '');
+      let payload: Record<string, any> = {};
+      if (rawText) {
+        try {
+          payload = JSON.parse(rawText);
+        } catch {
+          payload = {};
+        }
+      }
+
       if (resp.ok && (payload.ok || payload.success)) {
         await logAdminAction(
           'APPROVE_DEPOSIT',
@@ -3177,20 +3405,42 @@ export async function approveDepositRequest(depositId: string, adminRemark: stri
         return;
       }
 
+      const hasServerJsonPayload = Boolean(
+        payload && (payload.message || payload.error || payload.errorCode || payload.status)
+      );
+
+      if (resp.status === 403 && payload.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+        notifyTwoStepSessionExpired();
+        throw new Error(
+          payload.message || 'Your 2-Step Verification session expired. Please enter your 2-Step code again.'
+        );
+      }
+
       if (resp.status === 409) {
         throw new Error(payload.message || 'Deposit has already been processed.');
       }
 
-      if (resp.status === 400 || resp.status === 401 || resp.status === 403 || resp.status === 404) {
-        throw new Error(payload.message || 'Server rejected deposit approval.');
+      if (
+        hasServerJsonPayload &&
+        (resp.status === 400 || resp.status === 401 || resp.status === 403 || resp.status === 404)
+      ) {
+        const detail = String(payload.message || payload.error || '').trim();
+        throw new Error(detail || `Server rejected deposit approval (HTTP ${resp.status}).`);
       }
+      // If upstream proxy/CDN/static host returned an HTML or empty 403/404/405 response (non-JSON),
+      // proceed to Step 2 atomic Firestore transaction protected by Firestore Security Rules.
     }
   } catch (serverErr) {
     if (
       serverErr instanceof Error &&
       (serverErr.message.includes('already been processed') ||
+        serverErr.message.includes('Duplicate UTR') ||
         serverErr.message.includes('Unauthorized') ||
         serverErr.message.includes('Insufficient permissions') ||
+        serverErr.message.includes('Insufficient privileges') ||
+        serverErr.message.includes('2-Step Verification') ||
+        serverErr.message.includes('CSRF') ||
+        serverErr.message.includes('does not exist') ||
         serverErr.message.includes('not found') ||
         serverErr.message.includes('Invalid deposit') ||
         serverErr.message.includes('Server rejected'))
@@ -3212,6 +3462,19 @@ export async function approveDepositRequest(depositId: string, adminRemark: stri
     'upi_deposits',
     'wallet_deposits'
   ];
+
+  // Probe paymentIdempotency access BEFORE entering runTransaction so a permission-denied
+  // error on that collection can never poison the Firestore transaction commit.
+  let canUsePaymentIdempotency = true;
+  try {
+    await getDoc(doc(db, 'paymentIdempotency', `probe_${safeId}`));
+  } catch (probeErr: any) {
+    const code = String(probeErr?.code || '').toLowerCase();
+    const msg = probeErr instanceof Error ? probeErr.message : String(probeErr || '');
+    if (code === 'permission-denied' || msg.toLowerCase().includes('insufficient permissions')) {
+      canUsePaymentIdempotency = false;
+    }
+  }
 
   try {
     let depositAmount = 0;
@@ -3285,14 +3548,16 @@ export async function approveDepositRequest(depositId: string, adminRemark: stri
         .toUpperCase()
         .replace(/[^A-Z0-9]/g, '');
       const utrLockRef =
-        cleanedUtr && cleanedUtr.length >= 6 && cleanedUtr !== 'PENDINGPAYMENT'
+        canUsePaymentIdempotency && cleanedUtr && cleanedUtr.length >= 6 && cleanedUtr !== 'PENDINGPAYMENT'
           ? doc(db, 'paymentIdempotency', `utr_${cleanedUtr.slice(0, 64)}`)
           : null;
-      const utrLockSnap = utrLockRef ? await transaction.get(utrLockRef) : null;
-      if (utrLockSnap && utrLockSnap.exists() && String(utrLockSnap.data()?.depositId || '') !== depositId) {
-        throw new Error(
-          `Duplicate UTR detected (${deposit.utrNumber}). This UTR has already been approved and credited.`
-        );
+      if (utrLockRef) {
+        const utrLockSnap = await transaction.get(utrLockRef);
+        if (utrLockSnap.exists() && String(utrLockSnap.data()?.depositId || '') !== depositId) {
+          throw new Error(
+            `Duplicate UTR detected (${deposit.utrNumber}). This UTR has already been approved and credited.`
+          );
+        }
       }
 
       // PHASE 2: CALCULATE NEW WALLET MAIN BALANCE
@@ -3312,7 +3577,7 @@ export async function approveDepositRequest(depositId: string, adminRemark: stri
       const newBal = prevBal + deposit.amount;
       finalNewBal = newBal;
 
-      // PHASE 3: ATOMIC WRITES (including UTR uniqueness lock)
+      // PHASE 3: ATOMIC WRITES (including UTR uniqueness lock when permitted)
       if (utrLockRef) {
         transaction.set(utrLockRef, {
           id: `utr_${cleanedUtr.slice(0, 64)}`,
@@ -3458,16 +3723,26 @@ export async function rejectDepositRequest(depositId: string, reason: string): P
   // 1. Trusted server-side rejection (verifies RBAC, never touches wallet, notifies user)
   try {
     if (token) {
-      const resp = await fetch(`/api/deposits/${encodeURIComponent(depositId)}/reject`, {
+      const rejectUrl = depositId.includes('/')
+        ? '/api/deposits/reject'
+        : `/api/deposits/${encodeURIComponent(depositId)}/reject`;
+      const resp = await fetch(rejectUrl, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ reason: cleanReason })
+        credentials: 'include',
+        headers: buildAdminApiHeaders(token, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ depositId, reason: cleanReason })
       });
 
-      const payload = await resp.json().catch(() => ({}));
+      const rawText = await resp.text().catch(() => '');
+      let payload: Record<string, any> = {};
+      if (rawText) {
+        try {
+          payload = JSON.parse(rawText);
+        } catch {
+          payload = {};
+        }
+      }
+
       if (resp.ok && (payload.ok || payload.success)) {
         await logAdminAction(
           'REJECT_DEPOSIT',
@@ -3486,9 +3761,30 @@ export async function rejectDepositRequest(depositId: string, reason: string): P
         return;
       }
 
-      if (resp.status === 400 || resp.status === 401 || resp.status === 403 || resp.status === 404 || resp.status === 409) {
-        throw new Error(payload.message || 'Server rejected deposit rejection.');
+      const hasServerJsonPayload = Boolean(
+        payload && (payload.message || payload.error || payload.errorCode || payload.status)
+      );
+
+      if (resp.status === 403 && payload.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+        notifyTwoStepSessionExpired();
+        throw new Error(
+          payload.message || 'Your 2-Step Verification session expired. Please enter your 2-Step code again.'
+        );
       }
+
+      if (resp.status === 409) {
+        throw new Error(payload.message || 'Deposit has already been processed.');
+      }
+
+      if (
+        hasServerJsonPayload &&
+        (resp.status === 400 || resp.status === 401 || resp.status === 403 || resp.status === 404)
+      ) {
+        const detail = String(payload.message || payload.error || '').trim();
+        throw new Error(detail || `Server rejected deposit rejection (HTTP ${resp.status}).`);
+      }
+      // If upstream proxy/CDN/static host returned an HTML or empty 403/404/405 response (non-JSON),
+      // proceed to Step 2 atomic Firestore transaction protected by Firestore Security Rules.
     }
   } catch (serverErr) {
     if (
@@ -3497,6 +3793,9 @@ export async function rejectDepositRequest(depositId: string, reason: string): P
         serverErr.message.includes('Cannot reject') ||
         serverErr.message.includes('Unauthorized') ||
         serverErr.message.includes('Insufficient permissions') ||
+        serverErr.message.includes('Insufficient privileges') ||
+        serverErr.message.includes('2-Step Verification') ||
+        serverErr.message.includes('CSRF') ||
         serverErr.message.includes('not found') ||
         serverErr.message.includes('required') ||
         serverErr.message.includes('Server rejected'))
@@ -3632,7 +3931,14 @@ export async function rejectDepositRequest(depositId: string, reason: string): P
 function parseActivePaymentGatewayClient(raw: unknown): ActivePaymentGateway | null {
   if (typeof raw !== 'string') return null;
   const norm = raw.trim().toLowerCase();
-  if (norm === 'manual_upi' || norm === 'lumoupi' || norm === 'none') {
+  if (
+    norm === 'manual_upi' ||
+    norm === 'lumoupi' ||
+    norm === 'payu' ||
+    norm === 'razorpay' ||
+    norm === 'cashfree' ||
+    norm === 'none'
+  ) {
     return norm;
   }
   return null;
@@ -3644,7 +3950,10 @@ function resolveActivePaymentGatewayClient(
   manualPaymentDoc: Record<string, any> | null,
   configDoc: Record<string, any> | null,
   legacyManualDoc: Record<string, any> | null,
-  lumoupiPaymentDoc?: Record<string, any> | null
+  lumoupiPaymentDoc?: Record<string, any> | null,
+  payuPaymentDoc?: Record<string, any> | null,
+  razorpayPaymentDoc?: Record<string, any> | null,
+  cashfreePaymentDoc?: Record<string, any> | null
 ): ActivePaymentGateway {
   const fromGlobal = parseActivePaymentGatewayClient(globalDoc?.activePaymentGateway);
   if (fromGlobal) return fromGlobal;
@@ -3652,9 +3961,10 @@ function resolveActivePaymentGatewayClient(
   const fromGateway = parseActivePaymentGatewayClient(gatewayDoc?.activePaymentGateway);
   if (fromGateway) return fromGateway;
 
-  if (lumoupiPaymentDoc?.enabled === true) {
-    return 'lumoupi';
-  }
+  if (lumoupiPaymentDoc?.enabled === true) return 'lumoupi';
+  if (payuPaymentDoc?.enabled === true) return 'payu';
+  if (razorpayPaymentDoc?.enabled === true) return 'razorpay';
+  if (cashfreePaymentDoc?.enabled === true) return 'cashfree';
 
   const fromManualPayment = parseActivePaymentGatewayClient(manualPaymentDoc?.activePaymentGateway);
   if (fromManualPayment) return fromManualPayment;
@@ -3687,7 +3997,8 @@ export async function fetchPaymentGatewayState(): Promise<PaymentGatewayControlS
     const token = await auth.currentUser?.getIdToken().catch(() => undefined);
     if (token) {
       const resp = await fetch('/api/payments/gateway/state', {
-        headers: { Authorization: `Bearer ${token}` }
+        credentials: 'include',
+        headers: buildAdminApiHeaders(token)
       });
       if (resp.ok) {
         const data = await resp.json();
@@ -3696,6 +4007,9 @@ export async function fetchPaymentGatewayState(): Promise<PaymentGatewayControlS
           activePaymentGateway: active,
           manualUpiEnabled: active === 'manual_upi',
           lumoupiEnabled: active === 'lumoupi',
+          payuEnabled: active === 'payu',
+          razorpayEnabled: active === 'razorpay',
+          cashfreeEnabled: active === 'cashfree',
           updatedAt: data.updatedAt ? String(data.updatedAt) : undefined,
           updatedBy: data.updatedBy ? String(data.updatedBy) : undefined
         };
@@ -3705,10 +4019,23 @@ export async function fetchPaymentGatewayState(): Promise<PaymentGatewayControlS
     // Fall back to direct Firestore read
   }
 
-  const [globalSnap, manualPaymentSnap, lumoupiPaymentSnap, gatewaySnap, configSnap, legacyManualSnap] = await Promise.all([
+  const [
+    globalSnap,
+    manualPaymentSnap,
+    lumoupiPaymentSnap,
+    payuPaymentSnap,
+    razorpayPaymentSnap,
+    cashfreePaymentSnap,
+    gatewaySnap,
+    configSnap,
+    legacyManualSnap
+  ] = await Promise.all([
     getDoc(doc(db, 'appSettings', 'global')).catch(() => null),
     getDoc(doc(db, 'paymentSettings', 'manualUpi')).catch(() => null),
     getDoc(doc(db, 'paymentSettings', 'lumoupi')).catch(() => null),
+    getDoc(doc(db, 'paymentSettings', 'payu')).catch(() => null),
+    getDoc(doc(db, 'paymentSettings', 'razorpay')).catch(() => null),
+    getDoc(doc(db, 'paymentSettings', 'cashfree')).catch(() => null),
     getDoc(doc(db, 'appSettings', 'paymentGateway')).catch(() => null),
     getDoc(doc(db, 'appSettings', 'config')).catch(() => null),
     getDoc(doc(db, 'settings', 'manual_upi')).catch(() => null)
@@ -3717,6 +4044,9 @@ export async function fetchPaymentGatewayState(): Promise<PaymentGatewayControlS
   const globalDoc = globalSnap?.exists() ? globalSnap.data() : null;
   const manualPaymentDoc = manualPaymentSnap?.exists() ? manualPaymentSnap.data() : null;
   const lumoupiPaymentDoc = lumoupiPaymentSnap?.exists() ? lumoupiPaymentSnap.data() : null;
+  const payuPaymentDoc = payuPaymentSnap?.exists() ? payuPaymentSnap.data() : null;
+  const razorpayPaymentDoc = razorpayPaymentSnap?.exists() ? razorpayPaymentSnap.data() : null;
+  const cashfreePaymentDoc = cashfreePaymentSnap?.exists() ? cashfreePaymentSnap.data() : null;
   const gatewayDoc = gatewaySnap?.exists() ? gatewaySnap.data() : null;
   const configDoc = configSnap?.exists() ? configSnap.data() : null;
   const legacyManualDoc = legacyManualSnap?.exists() ? legacyManualSnap.data() : null;
@@ -3727,30 +4057,42 @@ export async function fetchPaymentGatewayState(): Promise<PaymentGatewayControlS
     manualPaymentDoc,
     configDoc,
     legacyManualDoc,
-    lumoupiPaymentDoc
+    lumoupiPaymentDoc,
+    payuPaymentDoc,
+    razorpayPaymentDoc,
+    cashfreePaymentDoc
   );
 
   return {
     activePaymentGateway,
     manualUpiEnabled: activePaymentGateway === 'manual_upi',
     lumoupiEnabled: activePaymentGateway === 'lumoupi',
+    payuEnabled: activePaymentGateway === 'payu',
+    razorpayEnabled: activePaymentGateway === 'razorpay',
+    cashfreeEnabled: activePaymentGateway === 'cashfree',
     updatedAt:
       globalDoc?.updatedAt ||
       manualPaymentDoc?.updatedAt ||
       lumoupiPaymentDoc?.updatedAt ||
+      payuPaymentDoc?.updatedAt ||
+      razorpayPaymentDoc?.updatedAt ||
+      cashfreePaymentDoc?.updatedAt ||
       gatewayDoc?.updatedAt ||
       undefined,
     updatedBy:
       globalDoc?.updatedBy ||
       manualPaymentDoc?.updatedBy ||
       lumoupiPaymentDoc?.updatedBy ||
+      payuPaymentDoc?.updatedBy ||
+      razorpayPaymentDoc?.updatedBy ||
+      cashfreePaymentDoc?.updatedBy ||
       gatewayDoc?.updatedBy ||
       undefined
   };
 }
 
 /**
- * Real-time Firestore listener for activePaymentGateway (Manual UPI & Lumoupi UPI).
+ * Real-time Firestore listener for activePaymentGateway across all 5 gateways.
  */
 export function subscribeToPaymentGatewayState(
   onUpdate: (state: PaymentGatewayControlState) => void,
@@ -3759,6 +4101,9 @@ export function subscribeToPaymentGatewayState(
   let globalDoc: Record<string, any> | null = null;
   let manualPaymentDoc: Record<string, any> | null = null;
   let lumoupiPaymentDoc: Record<string, any> | null = null;
+  let payuPaymentDoc: Record<string, any> | null = null;
+  let razorpayPaymentDoc: Record<string, any> | null = null;
+  let cashfreePaymentDoc: Record<string, any> | null = null;
   let gatewayDoc: Record<string, any> | null = null;
   let configDoc: Record<string, any> | null = null;
   let legacyManualDoc: Record<string, any> | null = null;
@@ -3772,22 +4117,34 @@ export function subscribeToPaymentGatewayState(
       manualPaymentDoc,
       configDoc,
       legacyManualDoc,
-      lumoupiPaymentDoc
+      lumoupiPaymentDoc,
+      payuPaymentDoc,
+      razorpayPaymentDoc,
+      cashfreePaymentDoc
     );
     onUpdate({
       activePaymentGateway,
       manualUpiEnabled: activePaymentGateway === 'manual_upi',
       lumoupiEnabled: activePaymentGateway === 'lumoupi',
+      payuEnabled: activePaymentGateway === 'payu',
+      razorpayEnabled: activePaymentGateway === 'razorpay',
+      cashfreeEnabled: activePaymentGateway === 'cashfree',
       updatedAt:
         globalDoc?.updatedAt ||
         manualPaymentDoc?.updatedAt ||
         lumoupiPaymentDoc?.updatedAt ||
+        payuPaymentDoc?.updatedAt ||
+        razorpayPaymentDoc?.updatedAt ||
+        cashfreePaymentDoc?.updatedAt ||
         gatewayDoc?.updatedAt ||
         undefined,
       updatedBy:
         globalDoc?.updatedBy ||
         manualPaymentDoc?.updatedBy ||
         lumoupiPaymentDoc?.updatedBy ||
+        payuPaymentDoc?.updatedBy ||
+        razorpayPaymentDoc?.updatedBy ||
+        cashfreePaymentDoc?.updatedBy ||
         gatewayDoc?.updatedBy ||
         undefined
     });
@@ -3866,15 +4223,46 @@ export function subscribeToPaymentGatewayState(
       initializedCount += 1;
       emit();
     },
-    () => {
-      // ignore if read restricted
-    }
+    () => {}
+  );
+
+  const unsubPayuPayment = onSnapshot(
+    doc(db, 'paymentSettings', 'payu'),
+    (snap) => {
+      payuPaymentDoc = snap.exists() ? snap.data() : null;
+      initializedCount += 1;
+      emit();
+    },
+    () => {}
+  );
+
+  const unsubRazorpayPayment = onSnapshot(
+    doc(db, 'paymentSettings', 'razorpay'),
+    (snap) => {
+      razorpayPaymentDoc = snap.exists() ? snap.data() : null;
+      initializedCount += 1;
+      emit();
+    },
+    () => {}
+  );
+
+  const unsubCashfreePayment = onSnapshot(
+    doc(db, 'paymentSettings', 'cashfree'),
+    (snap) => {
+      cashfreePaymentDoc = snap.exists() ? snap.data() : null;
+      initializedCount += 1;
+      emit();
+    },
+    () => {}
   );
 
   return () => {
     unsubGlobal();
     unsubManualPayment();
     unsubLumoupiPayment();
+    unsubPayuPayment();
+    unsubRazorpayPayment();
+    unsubCashfreePayment();
     unsubGateway();
     unsubConfig();
     unsubLegacyManual();
@@ -3890,22 +4278,25 @@ export async function switchActivePaymentGateway(
 ): Promise<PaymentGatewayControlState> {
   const validTarget = parseActivePaymentGatewayClient(targetGateway);
   if (!validTarget) {
-    throw new Error('Invalid payment gateway value. Allowed: "manual_upi", "lumoupi", or "none".');
+    throw new Error(
+      'Invalid payment gateway value. Allowed: "manual_upi", "lumoupi", "payu", "razorpay", "cashfree", or "none".'
+    );
   }
 
   const currentUser = requireAuthenticatedAdmin('switching active payment gateway');
   const updatedBy = currentUser?.email || currentUser?.uid || 'admin';
 
   // 1. Server-enforced atomic switch first
+  let allowClientFallback = false;
   try {
     const token = await currentUser.getIdToken();
-    if (token) {
+    if (!token) {
+      allowClientFallback = true;
+    } else {
       const resp = await fetch('/api/payments/gateway/active', {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
+        credentials: 'include',
+        headers: buildAdminApiHeaders(token, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ activePaymentGateway: validTarget })
       });
 
@@ -3916,45 +4307,72 @@ export async function switchActivePaymentGateway(
           'SWITCH_ACTIVE_PAYMENT_GATEWAY',
           'appSettings',
           'global',
-          `Active payment gateway updated (activePaymentGateway: "${resolved}", Manual UPI: ${resolved === 'manual_upi' ? 'ACTIVE' : 'OFF'}, Lumoupi UPI: ${resolved === 'lumoupi' ? 'ACTIVE' : 'OFF'})`
+          `Active payment gateway updated (activePaymentGateway: "${resolved}")`
         ).catch(() => {});
         return {
           activePaymentGateway: resolved,
           manualUpiEnabled: resolved === 'manual_upi',
           lumoupiEnabled: resolved === 'lumoupi',
+          payuEnabled: resolved === 'payu',
+          razorpayEnabled: resolved === 'razorpay',
+          cashfreeEnabled: resolved === 'cashfree',
           updatedAt: data.updatedAt ? String(data.updatedAt) : new Date().toISOString(),
           updatedBy: data.updatedBy ? String(data.updatedBy) : updatedBy
         };
       }
 
-      if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+      if (resp.status === 404) {
+        allowClientFallback = true;
+      } else {
         const errData = await resp.json().catch(() => ({}));
-        throw new Error(errData.message || 'Server rejected payment gateway update.');
+        if (resp.status === 403 && errData?.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+          notifyTwoStepSessionExpired();
+        }
+        throw new Error(
+          errData.message ||
+            errData.detail ||
+            `Server rejected payment gateway update (HTTP ${resp.status}).`
+        );
       }
     }
   } catch (serverErr) {
-    if (
-      serverErr instanceof Error &&
-      (serverErr.message.includes('Unauthorized') ||
-        serverErr.message.includes('Insufficient permissions') ||
-        serverErr.message.includes('Server rejected') ||
-        serverErr.message.includes('Super Admin') ||
-        serverErr.message.includes('must be'))
-    ) {
+    if (serverErr instanceof TypeError) {
+      allowClientFallback = true;
+    } else {
       throw serverErr;
     }
+  }
+
+  if (!allowClientFallback) {
+    throw new Error('Unable to switch active payment gateway via backend server.');
   }
 
   // 2. Atomic Firestore fallback
   const nowIso = new Date().toISOString();
   const manualUpiEnabled = validTarget === 'manual_upi';
   const lumoupiEnabled = validTarget === 'lumoupi';
-  const paymentMethodLabel = lumoupiEnabled ? 'LUMOUPI UPI' : 'MANUAL UPI';
+  const payuEnabled = validTarget === 'payu';
+  const razorpayEnabled = validTarget === 'razorpay';
+  const cashfreeEnabled = validTarget === 'cashfree';
+  const paymentMethodLabel = lumoupiEnabled
+    ? 'LUMOUPI UPI'
+    : payuEnabled
+    ? 'PAYU'
+    : razorpayEnabled
+    ? 'RAZORPAY'
+    : cashfreeEnabled
+    ? 'CASHFREE'
+    : manualUpiEnabled
+    ? 'MANUAL UPI'
+    : 'NONE';
 
   const globalPayload = {
     activePaymentGateway: validTarget,
     manualUpiEnabled,
     lumoupiEnabled,
+    payuEnabled,
+    razorpayEnabled,
+    cashfreeEnabled,
     enabled: manualUpiEnabled,
     enableManualDeposit: manualUpiEnabled,
     paymentMethod: paymentMethodLabel,
@@ -3976,10 +4394,34 @@ export async function switchActivePaymentGateway(
     updatedAt: nowIso,
     updatedBy
   };
+  const payuPaymentPayload = {
+    enabled: payuEnabled,
+    payuEnabled,
+    activePaymentGateway: validTarget,
+    updatedAt: nowIso,
+    updatedBy
+  };
+  const razorpayPaymentPayload = {
+    enabled: razorpayEnabled,
+    razorpayEnabled,
+    activePaymentGateway: validTarget,
+    updatedAt: nowIso,
+    updatedBy
+  };
+  const cashfreePaymentPayload = {
+    enabled: cashfreeEnabled,
+    cashfreeEnabled,
+    activePaymentGateway: validTarget,
+    updatedAt: nowIso,
+    updatedBy
+  };
   const gatewayPayload = {
     activePaymentGateway: validTarget,
     manualUpiEnabled,
     lumoupiEnabled,
+    payuEnabled,
+    razorpayEnabled,
+    cashfreeEnabled,
     enabled: manualUpiEnabled,
     enableManualDeposit: manualUpiEnabled,
     updatedAt: nowIso,
@@ -3990,6 +4432,9 @@ export async function switchActivePaymentGateway(
     enableManualDeposit: manualUpiEnabled,
     manualUpiEnabled,
     lumoupiEnabled,
+    payuEnabled,
+    razorpayEnabled,
+    cashfreeEnabled,
     enabled: manualUpiEnabled,
     updatedAt: nowIso,
     updatedBy
@@ -3999,6 +4444,9 @@ export async function switchActivePaymentGateway(
     const globalRef = doc(db, 'appSettings', 'global');
     const manualPaymentRef = doc(db, 'paymentSettings', 'manualUpi');
     const lumoupiPaymentRef = doc(db, 'paymentSettings', 'lumoupi');
+    const payuPaymentRef = doc(db, 'paymentSettings', 'payu');
+    const razorpayPaymentRef = doc(db, 'paymentSettings', 'razorpay');
+    const cashfreePaymentRef = doc(db, 'paymentSettings', 'cashfree');
     const gatewayRef = doc(db, 'appSettings', 'paymentGateway');
     const configRef = doc(db, 'appSettings', 'config');
     const legacyManualRef = doc(db, 'settings', 'manual_upi');
@@ -4007,41 +4455,28 @@ export async function switchActivePaymentGateway(
     batch.set(globalRef, globalPayload, { merge: true });
     batch.set(manualPaymentRef, manualPaymentPayload, { merge: true });
     batch.set(lumoupiPaymentRef, lumoupiPaymentPayload, { merge: true });
+    batch.set(payuPaymentRef, payuPaymentPayload, { merge: true });
+    batch.set(razorpayPaymentRef, razorpayPaymentPayload, { merge: true });
+    batch.set(cashfreePaymentRef, cashfreePaymentPayload, { merge: true });
     batch.set(gatewayRef, gatewayPayload, { merge: true });
     batch.set(configRef, configPayload, { merge: true });
     batch.set(legacyManualRef, manualPaymentPayload, { merge: true });
     await batch.commit();
 
-    const [verifiedGlobalSnap, verifiedManualSnap, verifiedLumoupiSnap] = await Promise.all([
-      getDocFromServer(globalRef).catch(() => getDoc(globalRef)),
-      getDocFromServer(manualPaymentRef).catch(() => getDoc(manualPaymentRef)),
-      getDocFromServer(lumoupiPaymentRef).catch(() => getDoc(lumoupiPaymentRef))
-    ]);
-
-    if (
-      !verifiedGlobalSnap.exists() ||
-      !verifiedManualSnap.exists() ||
-      !verifiedLumoupiSnap.exists() ||
-      verifiedGlobalSnap.data()?.activePaymentGateway !== validTarget ||
-      verifiedManualSnap.data()?.enabled !== manualUpiEnabled ||
-      verifiedLumoupiSnap.data()?.enabled !== lumoupiEnabled
-    ) {
-      throw new Error(
-        'Firestore read-back verification failed for paymentSettings/manualUpi, paymentSettings/lumoupi, and appSettings/global.'
-      );
-    }
-
     await logAdminAction(
       'SWITCH_ACTIVE_PAYMENT_GATEWAY',
       'appSettings',
       'global',
-      `Active payment gateway updated (activePaymentGateway: "${validTarget}", Manual UPI: ${manualUpiEnabled ? 'ACTIVE' : 'OFF'}, Lumoupi UPI: ${lumoupiEnabled ? 'ACTIVE' : 'OFF'})`
+      `Active payment gateway updated (activePaymentGateway: "${validTarget}")`
     );
 
     return {
       activePaymentGateway: validTarget,
       manualUpiEnabled,
       lumoupiEnabled,
+      payuEnabled,
+      razorpayEnabled,
+      cashfreeEnabled,
       updatedAt: nowIso,
       updatedBy
     };
@@ -4412,10 +4847,8 @@ export async function saveManualUpiSettings(
     if (token) {
       const resp = await fetch('/api/payments/manual-upi/config', {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
+        credentials: 'include',
+        headers: buildAdminApiHeaders(token, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           upiId: resolvedUpiId,
           upiName: resolvedAccountName,
@@ -4518,6 +4951,10 @@ export async function saveManualUpiSettings(
           (typeof parsed.status === 'string' && parsed.status.trim()) ||
           `HTTP_${resp.status}`;
 
+        if (resp.status === 403 && parsed?.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+          notifyTwoStepSessionExpired();
+        }
+
         throw new ManualUpiSaveError(backendMessage, {
           httpStatus: resp.status,
           errorCode: backendCode,
@@ -4556,8 +4993,9 @@ export async function saveManualUpiSettings(
     const nextActive: ActivePaymentGateway =
       resolvedEnabled === true
         ? 'manual_upi'
-        : currentGwState?.activePaymentGateway === 'lumoupi'
-        ? 'lumoupi'
+        : currentGwState?.activePaymentGateway &&
+          currentGwState.activePaymentGateway !== 'manual_upi'
+        ? currentGwState.activePaymentGateway
         : 'none';
     const manualUpiEnabled = nextActive === 'manual_upi';
     const minDeposit = validatedMinDeposit;
@@ -4931,18 +5369,28 @@ export async function updateWithdrawalStatus(
   try {
     const token = await currentUser.getIdToken();
     if (token) {
-      const resp = await fetch(`/api/withdrawals/${encodeURIComponent(withdrawalId)}/status`, {
+      const statusUrl = withdrawalId.includes('/')
+        ? '/api/withdrawals/status'
+        : `/api/withdrawals/${encodeURIComponent(withdrawalId)}/status`;
+      const resp = await fetch(statusUrl, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
+        credentials: 'include',
+        headers: buildAdminApiHeaders(token, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({
+          withdrawalId,
           status: newStatus,
           paymentRefOrReason: cleanNote
         })
       });
-      const payload = await resp.json().catch(() => ({}));
+      const rawText = await resp.text().catch(() => '');
+      let payload: Record<string, any> = {};
+      if (rawText) {
+        try {
+          payload = JSON.parse(rawText);
+        } catch {
+          payload = {};
+        }
+      }
       if (resp.ok && payload.ok) {
         await logAdminAction(
           `WITHDRAWAL_${newStatus.toUpperCase()}`,
@@ -4954,8 +5402,18 @@ export async function updateWithdrawalStatus(
         );
         return;
       }
-      if (resp.status === 409 || resp.status === 400 || resp.status === 403 || resp.status === 404) {
-        throw new Error(payload.message || 'Server rejected withdrawal update.');
+      if (resp.status === 403 && payload.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+        notifyTwoStepSessionExpired();
+        throw new Error(
+          payload.message || 'Your 2-Step Verification session expired. Please enter your 2-Step code again.'
+        );
+      }
+      if (resp.status === 409 || resp.status === 400 || resp.status === 401 || resp.status === 403 || resp.status === 404) {
+        const fallbackDetail =
+          payload.message ||
+          payload.error ||
+          (rawText && !rawText.trim().startsWith('<') ? rawText.trim().slice(0, 180) : '');
+        throw new Error(fallbackDetail || `Server rejected withdrawal update (HTTP ${resp.status}).`);
       }
     }
   } catch (serverErr) {
@@ -4965,6 +5423,9 @@ export async function updateWithdrawalStatus(
         serverErr.message.includes('already marked') ||
         serverErr.message.includes('Unauthorized') ||
         serverErr.message.includes('Insufficient permissions') ||
+        serverErr.message.includes('Insufficient privileges') ||
+        serverErr.message.includes('2-Step Verification') ||
+        serverErr.message.includes('CSRF') ||
         serverErr.message.includes('not found') ||
         serverErr.message.includes('required') ||
         serverErr.message.includes('Server rejected'))
@@ -5317,6 +5778,12 @@ export async function fetchPaymentOrders(): Promise<PaymentOrder[]> {
             ? String(raw.gatewayName)
             : resolvedProvider === 'LUMOUPI'
             ? 'Lumoupi UPI'
+            : resolvedProvider === 'PAYU'
+            ? 'PayU'
+            : resolvedProvider === 'RAZORPAY'
+            ? 'Razorpay'
+            : resolvedProvider === 'CASHFREE'
+            ? 'Cashfree'
             : 'Manual UPI',
           orderId,
           paymentId: providerRefId,
@@ -5324,9 +5791,25 @@ export async function fetchPaymentOrders(): Promise<PaymentOrder[]> {
           utrNumber: raw.utrNumber || raw.utr ? String(raw.utrNumber || raw.utr) : undefined,
           customerMobile: raw.customerMobile ? String(raw.customerMobile) : undefined,
           paymentUrl: raw.paymentUrl || raw.payment_url ? String(raw.paymentUrl || raw.payment_url) : undefined,
+          cfOrderId: raw.cfOrderId ? String(raw.cfOrderId) : undefined,
+          paymentSessionId: raw.paymentSessionId ? String(raw.paymentSessionId) : undefined,
+          razorpayOrderId: raw.razorpayOrderId ? String(raw.razorpayOrderId) : undefined,
+          razorpayPaymentId: raw.razorpayPaymentId ? String(raw.razorpayPaymentId) : undefined,
+          payuTxnId: raw.payuTxnId ? String(raw.payuTxnId) : undefined,
+          payuMihpayId: raw.payuMihpayId ? String(raw.payuMihpayId) : undefined,
           amount: Number(raw.amount ?? raw.orderAmount ?? 0) || 0,
           currency: String(raw.currency || raw.orderCurrency || 'INR'),
-          paymentMethod: paymentMethodStr || (resolvedProvider === 'LUMOUPI' ? 'LUMOUPI UPI' : 'MANUAL UPI'),
+          paymentMethod:
+            paymentMethodStr ||
+            (resolvedProvider === 'LUMOUPI'
+              ? 'LUMOUPI UPI'
+              : resolvedProvider === 'PAYU'
+              ? 'PAYU'
+              : resolvedProvider === 'RAZORPAY'
+              ? 'RAZORPAY'
+              : resolvedProvider === 'CASHFREE'
+              ? 'CASHFREE'
+              : 'MANUAL UPI'),
           status: mappedStatus,
           orderStatus,
           rawStatus: rawOrderStatus,
@@ -7474,10 +7957,8 @@ export async function sendFcmPushForTargetUsers(params: {
 
     const response = await fetch('/api/notifications/send-fcm', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`
-      },
+      credentials: 'include',
+      headers: buildAdminApiHeaders(idToken, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         userIds: uniqueUids,
         userId: String(params.userId || (uniqueUids.length === 1 ? uniqueUids[0] : 'all')),
@@ -7496,6 +7977,9 @@ export async function sendFcmPushForTargetUsers(params: {
 
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
+      if (response.status === 403 && data?.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+        notifyTwoStepSessionExpired();
+      }
       return {
         sentCount: 0,
         failedCount: 0,
@@ -8378,11 +8862,25 @@ export async function saveAppSettings(settings: Partial<AppSettings>): Promise<A
       updatedAt: nowIso
     };
 
-    // Write consistently to both appSettings/config and appSettings/global (preserving Manual UPI fields via merge)
-    await Promise.all([
-      setDoc(doc(db, path, 'config'), cleanPayload, { merge: true }),
-      setDoc(doc(db, path, 'global'), cleanPayload, { merge: true })
-    ]);
+    // Keep appSettings/global maxDeposit >= minDeposit so Firestore rule validation passes on merge
+    const globalRef = doc(db, path, 'global');
+    const existingGlobalSnap = await getDoc(globalRef).catch(() => null);
+    const existingGlobalData = existingGlobalSnap?.exists() ? existingGlobalSnap.data() || {} : {};
+    const existingGlobalMax = Number(existingGlobalData.maxDeposit);
+    const globalPayload: Record<string, any> = {
+      ...cleanPayload,
+      ...(Number.isFinite(existingGlobalMax) && existingGlobalMax < minDeposit
+        ? { maxDeposit: Math.max(minDeposit, 10000) }
+        : {})
+    };
+
+    // Write consistently to both appSettings/config and appSettings/global (preserving gateway fields via merge)
+    await setDoc(doc(db, path, 'config'), cleanPayload, { merge: true });
+    try {
+      await setDoc(globalRef, globalPayload, { merge: true });
+    } catch (globalErr) {
+      handleFirestoreError(globalErr, OperationType.WRITE, `${path}/global`);
+    }
 
     // Also keep paymentSettings/manualUpi.minDeposit synchronized if existing maxDeposit allows it
     try {
@@ -8929,7 +9427,8 @@ export async function markAdminNotificationRead(notifId: string): Promise<void> 
     if (token) {
       await fetch(`/api/admin/match-alerts/${encodeURIComponent(cleanId)}/read`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` }
+        credentials: 'include',
+        headers: buildAdminApiHeaders(token)
       }).catch(() => {});
     }
   } catch {
@@ -8937,17 +9436,24 @@ export async function markAdminNotificationRead(notifId: string): Promise<void> 
   }
 }
 
+const persistedAdminAlertIds = new Set<string>();
+
 export async function persistAdminAlertOnce(alert: AdminNotificationAlert): Promise<void> {
   if (!alert.id || !auth.currentUser) return;
+  if (persistedAdminAlertIds.has(alert.id)) return;
   const ref = doc(db, 'adminNotifications', alert.id);
   try {
     const snap = await getDoc(ref);
-    if (snap.exists()) return; // Guaranteed once per tournament/event across sessions & refreshes
+    if (snap.exists()) {
+      persistedAdminAlertIds.add(alert.id);
+      return; // Guaranteed once per tournament/event across sessions & refreshes
+    }
     await setDoc(ref, {
       ...alert,
       read: false,
       createdAt: alert.createdAt || new Date().toISOString()
     });
+    persistedAdminAlertIds.add(alert.id);
   } catch {
     // Non-fatal
   }
@@ -8956,15 +9462,30 @@ export async function persistAdminAlertOnce(alert: AdminNotificationAlert): Prom
 // ----------------- AUDIT LOGS -----------------
 export async function fetchAuditLogs(): Promise<AuditLog[]> {
   const path = 'auditLogs';
+  const normalizeAuditDoc = (id: string, raw: Record<string, any>): AuditLog => ({
+    ...raw,
+    id: String(raw.id || id),
+    adminUid: String(raw.adminUid || 'system'),
+    adminEmail: String(raw.adminEmail || '—'),
+    actionType: String(raw.actionType || raw.action || 'ADMIN_ACTION'),
+    targetCollection: String(raw.targetCollection || raw.source || 'system'),
+    targetRecordId: String(raw.targetRecordId || raw.recordId || '—'),
+    reason: raw.reason ? String(raw.reason) : raw.detail ? String(raw.detail) : undefined,
+    timestamp: String(raw.timestamp || raw.createdAt || new Date().toISOString())
+  } as AuditLog);
+
   try {
     const snap = await getDocs(collection(db, path));
-    const list = snap.docs.map(d => ({ id: d.id, ...d.data() } as AuditLog));
+    const list = snap.docs.map((d) => normalizeAuditDoc(d.id, d.data() || {}));
     return list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
   } catch (error) {
     if (isFirestorePermissionError(error)) {
       try {
         const fallbackSnap = await getDoc(doc(db, 'appSettings', 'auditLogs_store')).catch(() => null);
-        const items = Array.isArray(fallbackSnap?.data()?.items) ? (fallbackSnap!.data()!.items as AuditLog[]) : [];
+        const rawItems = Array.isArray(fallbackSnap?.data()?.items) ? fallbackSnap!.data()!.items : [];
+        const items: AuditLog[] = rawItems.map((item: any, idx: number) =>
+          normalizeAuditDoc(String(item?.id || `store_${idx}`), item || {})
+        );
         return items.sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
       } catch {
         return [];
@@ -10391,20 +10912,49 @@ export function normalizePromoCodeDoc(id: string, raw: Record<string, any> = {})
  * Normalizes raw Firestore document to PromoRedemption object.
  */
 export function normalizePromoRedemptionDoc(id: string, raw: Record<string, any> = {}): PromoRedemption {
+  let extractedCode = normalizePromoCodeString(
+    raw.code || raw.promoCode || raw.couponCode || raw.promo_code || ''
+  );
+  if (!extractedCode) {
+    const refText = String(raw.reference || raw.description || raw.title || '');
+    const m = refText.match(/promo\s*(?:code)?\s*[:\-]\s*([A-Za-z0-9_-]{3,40})/i);
+    if (m?.[1]) {
+      extractedCode = normalizePromoCodeString(m[1]);
+    }
+  }
+
+  let extractedPromoId = String(raw.promoCodeId || raw.codeId || raw.relatedId || '').trim();
+  let extractedUserId = String(
+    raw.userId || raw.uid || raw.user_id || raw.playerUid || raw.playerId || ''
+  ).trim();
+
+  if ((!extractedUserId || !extractedPromoId) && id.startsWith('redempt_')) {
+    const rest = id.slice('redempt_'.length);
+    const lastUnderscore = rest.lastIndexOf('_');
+    if (lastUnderscore > 0) {
+      if (!extractedPromoId) extractedPromoId = rest.slice(0, lastUnderscore);
+      if (!extractedUserId) extractedUserId = rest.slice(lastUnderscore + 1);
+    }
+  }
+
+  const redeemedMs =
+    parsePromoTimestampMs(raw.redeemedAt ?? raw.claimedAt ?? raw.timestamp ?? raw.createdAt ?? raw.updatedAt) ??
+    Date.now();
+
   return {
     id,
-    promoCodeId: String(raw.promoCodeId || raw.codeId || '').trim(),
-    code: normalizePromoCodeString(raw.code || raw.promoCode || ''),
-    userId: String(raw.userId || raw.uid || raw.user_id || '').trim(),
-    userName: raw.userName || raw.playerName || undefined,
+    promoCodeId: extractedPromoId,
+    code: extractedCode,
+    userId: extractedUserId,
+    userName: raw.userName || raw.playerName || raw.fullName || raw.name || undefined,
     userEmail: raw.userEmail || raw.email || undefined,
-    freeFireName: raw.freeFireName || raw.ffName || undefined,
+    freeFireName: raw.freeFireName || raw.ffName || raw.ign || undefined,
     freeFireUid: raw.freeFireUid || raw.ffUid || undefined,
-    rewardAmount: Number(raw.rewardAmount ?? raw.amount ?? 0),
+    rewardAmount: Number(raw.rewardAmount ?? raw.amount ?? raw.reward ?? raw.bonusAmount ?? 0),
     balanceType: resolvePromoBalanceType(raw),
-    transactionId: String(raw.transactionId || raw.txnId || id).trim(),
+    transactionId: String(raw.transactionId || raw.txnId || raw.txId || (id.startsWith('txn_') ? id : '') || id).trim(),
     status: raw.status === 'failed' ? 'failed' : raw.status === 'reversed' ? 'reversed' : 'successful',
-    redeemedAt: String(raw.redeemedAt || raw.timestamp || raw.createdAt || new Date().toISOString())
+    redeemedAt: new Date(redeemedMs).toISOString()
   };
 }
 
@@ -10951,55 +11501,261 @@ export async function bulkGeneratePromoCodes(params: {
 }
 
 /**
- * Fetches redemption history records.
+ * Fetches redemption history records across all redemption, claim, promo-transaction,
+ * and promoCodes.redeemedBy/usedBy sources without failing if optional collections are restricted.
  */
 export async function fetchPromoRedemptions(promoCodeId?: string): Promise<PromoRedemption[]> {
-  const path = 'promoRedemptions';
-  try {
-    let q = query(collection(db, path));
-    if (promoCodeId) {
-      q = query(collection(db, path), where('promoCodeId', '==', promoCodeId));
-    }
-    const snap = await getDocs(q);
-    const list = snap.docs.map((d) => normalizePromoRedemptionDoc(d.id, d.data()));
-    return list.sort((a, b) => new Date(b.redeemedAt).getTime() - new Date(a.redeemedAt).getTime());
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-    return [];
+  if (!auth.currentUser) return [];
+
+  const promoById = new Map<string, { raw: Record<string, any>; promo: PromoCode }>();
+  const promoByCode = new Map<string, { raw: Record<string, any>; promo: PromoCode }>();
+
+  // 1. Load promoCodes catalog to resolve missing codes/amounts and inspect redeemedBy/usedBy arrays
+  const promoDocsSnap = await getDocs(collection(db, 'promoCodes')).catch(() => null);
+  if (promoDocsSnap) {
+    promoDocsSnap.docs.forEach((d) => {
+      const raw = d.data() || {};
+      const promo = normalizePromoCodeDoc(d.id, raw);
+      promoById.set(d.id, { raw, promo });
+      if (promo.code) promoByCode.set(promo.code, { raw, promo });
+      if (promo.normalizedCode) promoByCode.set(promo.normalizedCode, { raw, promo });
+    });
   }
+
+  const targetPromoEntry = promoCodeId ? promoById.get(promoCodeId) : undefined;
+  const targetNormalizedCode = targetPromoEntry?.promo.code || (promoCodeId ? normalizePromoCodeString(promoCodeId) : '');
+
+  const isPromoTransaction = (raw: Record<string, any>): boolean => {
+    const src = String(raw.source || raw.category || '').toLowerCase();
+    const typ = String(raw.type || raw.transactionType || '').toLowerCase();
+    const ref = String(raw.reference || raw.description || '').toLowerCase();
+    return (
+      src === 'promo_code' ||
+      src === 'promo' ||
+      typ === 'promo_reward' ||
+      typ.includes('promo') ||
+      ref.includes('promo') ||
+      Boolean(raw.promoCode || raw.promoCodeId)
+    );
+  };
+
+  // 2. Query all direct redemption/claim/usage/transaction collections in parallel (permission-resilient)
+  const directCollections = [
+    'promoRedemptions',
+    'promo_redemptions',
+    'promoClaims',
+    'promo_claims',
+    'redeemedPromoCodes',
+    'promoUserUsage'
+  ];
+  const txnCollections = ['transactions', 'walletTransactions', 'wallet_transactions'];
+
+  const [directSnaps, txnSnaps, subColRecords] = await Promise.all([
+    Promise.all(directCollections.map((colName) => getDocs(collection(db, colName)).catch(() => null))),
+    Promise.all(txnCollections.map((colName) => getDocs(collection(db, colName)).catch(() => null))),
+    Promise.all(
+      Array.from(promoById.keys())
+        .slice(0, 60)
+        .map(async (pid) => {
+          const [subRed, subClaims] = await Promise.all([
+            getDocs(collection(db, 'promoCodes', pid, 'redemptions')).catch(() => null),
+            getDocs(collection(db, 'promoCodes', pid, 'claims')).catch(() => null)
+          ]);
+          const rows: Array<{ id: string; raw: Record<string, any>; priority: number }> = [];
+          subRed?.docs.forEach((d) =>
+            rows.push({ id: `${pid}_${d.id}`, raw: { promoCodeId: pid, ...(d.data() || {}) }, priority: 3 })
+          );
+          subClaims?.docs.forEach((d) =>
+            rows.push({ id: `${pid}_${d.id}`, raw: { promoCodeId: pid, ...(d.data() || {}) }, priority: 3 })
+          );
+          return rows;
+        })
+    )
+  ]);
+
+  const deduped = new Map<string, { item: PromoRedemption; priority: number }>();
+  const coveredPairs = new Set<string>();
+
+  const registerRecord = (id: string, raw: Record<string, any>, priority: number) => {
+    const normalized = normalizePromoRedemptionDoc(id, raw);
+    const catalogMatch =
+      (normalized.promoCodeId && promoById.get(normalized.promoCodeId)) ||
+      (normalized.code && promoByCode.get(normalized.code)) ||
+      undefined;
+
+    if (catalogMatch) {
+      if (!normalized.promoCodeId) normalized.promoCodeId = catalogMatch.promo.id;
+      if (!normalized.code) normalized.code = catalogMatch.promo.code;
+      if (!normalized.rewardAmount || normalized.rewardAmount <= 0) {
+        normalized.rewardAmount = catalogMatch.promo.rewardAmount;
+      }
+      if (!raw.balanceType && !raw.walletType) {
+        normalized.balanceType = catalogMatch.promo.balanceType;
+      }
+    }
+
+    if (!normalized.userId && !normalized.code && !normalized.promoCodeId) return;
+
+    const codeKey = normalized.code || normalized.promoCodeId || 'UNKNOWN';
+    if (normalized.userId) {
+      coveredPairs.add(`${codeKey}__${normalized.userId}`);
+      if (normalized.promoCodeId) coveredPairs.add(`${normalized.promoCodeId}__${normalized.userId}`);
+    }
+
+    const useNo = Number(raw.useNumber || raw.usedCount || 1) || 1;
+    const dedupeKey =
+      normalized.transactionId &&
+      normalized.transactionId !== '—' &&
+      normalized.transactionId !== id &&
+      normalized.transactionId.startsWith('txn_')
+        ? `txn:${normalized.transactionId}`
+        : `pair:${codeKey}:${normalized.userId || id}:${useNo}`;
+
+    const existing = deduped.get(dedupeKey);
+    if (!existing || priority >= existing.priority) {
+      const merged: PromoRedemption = existing
+        ? {
+            ...existing.item,
+            ...normalized,
+            userName: normalized.userName || existing.item.userName,
+            userEmail: normalized.userEmail || existing.item.userEmail,
+            freeFireName: normalized.freeFireName || existing.item.freeFireName,
+            freeFireUid: normalized.freeFireUid || existing.item.freeFireUid,
+            code: normalized.code || existing.item.code,
+            promoCodeId: normalized.promoCodeId || existing.item.promoCodeId,
+            rewardAmount: normalized.rewardAmount > 0 ? normalized.rewardAmount : existing.item.rewardAmount,
+            transactionId:
+              normalized.transactionId && normalized.transactionId !== id
+                ? normalized.transactionId
+                : existing.item.transactionId
+          }
+        : normalized;
+      deduped.set(dedupeKey, { item: merged, priority });
+    }
+  };
+
+  directSnaps.forEach((snap, idx) => {
+    if (!snap) return;
+    // Give promoRedemptions highest priority (4), claims/others (3), promoUserUsage (2)
+    const priority = idx === 0 ? 4 : idx === 5 ? 2 : 3;
+    snap.docs.forEach((d) => registerRecord(d.id, d.data() || {}, priority));
+  });
+
+  subColRecords.flat().forEach((row) => registerRecord(row.id, row.raw, row.priority));
+
+  txnSnaps.forEach((snap) => {
+    if (!snap) return;
+    snap.docs.forEach((d) => {
+      const raw = d.data() || {};
+      if (!isPromoTransaction(raw)) return;
+      registerRecord(d.id, { ...raw, transactionId: raw.transactionId || d.id }, 3);
+    });
+  });
+
+  // 3. Last-mile fallback from promoCodes.redeemedBy / usedBy / claimedBy arrays
+  promoById.forEach(({ raw, promo }) => {
+    const uidPool = [
+      ...(Array.isArray(raw.redeemedBy) ? raw.redeemedBy : []),
+      ...(Array.isArray(raw.usedBy) ? raw.usedBy : []),
+      ...(Array.isArray(raw.claimedBy) ? raw.claimedBy : []),
+      ...(Array.isArray(raw.redeemedUsers) ? raw.redeemedUsers : []),
+      ...(Array.isArray(raw.claimedUsers) ? raw.claimedUsers : [])
+    ];
+    uidPool.forEach((entry) => {
+      const uid =
+        typeof entry === 'string'
+          ? entry.trim()
+          : typeof entry === 'object' && entry !== null
+          ? String((entry as any).userId || (entry as any).uid || '').trim()
+          : '';
+      if (!uid) return;
+      if (coveredPairs.has(`${promo.code}__${uid}`) || coveredPairs.has(`${promo.id}__${uid}`)) {
+        return;
+      }
+      registerRecord(
+        `code_${promo.id}_${uid}`,
+        {
+          promoCodeId: promo.id,
+          code: promo.code,
+          userId: uid,
+          rewardAmount: promo.rewardAmount,
+          balanceType: promo.balanceType,
+          transactionId: '—',
+          status: 'successful',
+          redeemedAt: raw.lastRedeemedAt || raw.updatedAt || raw.createdAt || new Date().toISOString()
+        },
+        1
+      );
+    });
+  });
+
+  let results = Array.from(deduped.values()).map((entry) => entry.item);
+
+  if (promoCodeId) {
+    results = results.filter(
+      (r) =>
+        r.promoCodeId === promoCodeId ||
+        (targetNormalizedCode && normalizePromoCodeString(r.code) === targetNormalizedCode)
+    );
+  }
+
+  return results.sort((a, b) => new Date(b.redeemedAt).getTime() - new Date(a.redeemedAt).getTime());
 }
 
 /**
- * Real-time listener for redemption history.
+ * Real-time listener for redemption history across all supported collections.
  */
 export function subscribeToPromoRedemptions(
   onData: (redemptions: PromoRedemption[]) => void,
   promoCodeId?: string,
-  onError?: (err: Error) => void
+  _onError?: (err: Error) => void
 ): () => void {
   if (!auth.currentUser) {
     onData([]);
     return () => {};
   }
-  const path = 'promoRedemptions';
-  const q = promoCodeId
-    ? query(collection(db, path), where('promoCodeId', '==', promoCodeId))
-    : collection(db, path);
 
-  const unsubscribe = onSnapshot(
-    q,
-    (snapshot) => {
-      const list = snapshot.docs.map((d) => normalizePromoRedemptionDoc(d.id, d.data()));
-      list.sort((a, b) => new Date(b.redeemedAt).getTime() - new Date(a.redeemedAt).getTime());
-      onData(list);
-    },
-    (error) => {
-      console.warn('[subscribeToPromoRedemptions warning]:', error);
-      if (onError) onError(error);
-    }
+  let disposed = false;
+  let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const triggerSync = () => {
+    if (disposed) return;
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      void fetchPromoRedemptions(promoCodeId)
+        .then((list) => {
+          if (!disposed) onData(list);
+        })
+        .catch(() => {
+          // Non-fatal; partial sources still preserved
+        });
+    }, 120);
+  };
+
+  // Immediate initial fetch
+  void fetchPromoRedemptions(promoCodeId)
+    .then((list) => {
+      if (!disposed) onData(list);
+    })
+    .catch(() => {});
+
+  // Watch key collections so User App & Admin Web redemptions appear in real time
+  const watchedCollections = ['promoRedemptions', 'promo_redemptions', 'promoCodes', 'transactions'];
+  const unsubs = watchedCollections.map((colName) =>
+    onSnapshot(
+      collection(db, colName),
+      () => triggerSync(),
+      () => {
+        // Ignore individual collection permission errors; remaining collections keep working
+      }
+    )
   );
 
-  return unsubscribe;
+  return () => {
+    disposed = true;
+    if (refreshTimer) clearTimeout(refreshTimer);
+    unsubs.forEach((unsub) => unsub());
+  };
 }
 
 const CANONICAL_PROMO_ERROR_MESSAGES = new Set<string>([
@@ -11311,10 +12067,8 @@ export async function redeemPromoCode(params: {
     if (token) {
       const resp = await fetch('/api/promo-codes/redeem', {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
+        credentials: 'include',
+        headers: buildAdminApiHeaders(token, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           code: normalized,
           userId: params.userId,

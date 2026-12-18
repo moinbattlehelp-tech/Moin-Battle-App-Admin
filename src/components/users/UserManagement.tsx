@@ -30,7 +30,8 @@ import {
   updateUserPermittedDetails,
   fetchAllWallets,
   fetchUserWallet,
-  formatUserFacingError
+  formatUserFacingError,
+  deduplicateDepositTransactions
 } from '../../services/adminService';
 import { buildAccountAuditContext, auditUserAccount, AccountClassification } from '../../utils/accountAuditUtils';
 import { formatISTDate, formatISTDateTime } from '../../utils/dateUtils';
@@ -272,11 +273,12 @@ export const UserManagement: React.FC<UserManagementProps> = ({
 
   const selectedUserTransactions = useMemo(() => {
     if (!selectedUser) return [];
-    return transactions.filter(
+    const matched = transactions.filter(
       (t) =>
         t.userId === selectedUser.uid ||
         (selectedUser.email && t.userEmail?.toLowerCase() === selectedUser.email.toLowerCase())
     );
+    return deduplicateDepositTransactions(matched, { singleUserScope: true });
   }, [selectedUser, transactions]);
 
   return (

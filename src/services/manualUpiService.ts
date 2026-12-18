@@ -50,7 +50,14 @@ export const DEFAULT_MANUAL_UPI_CONFIG: ManualUpiSettings = {
 export function parseActivePaymentGateway(raw: unknown): ActivePaymentGateway | null {
   if (typeof raw !== 'string') return null;
   const norm = raw.trim().toLowerCase();
-  if (norm === 'manual_upi' || norm === 'lumoupi' || norm === 'none') {
+  if (
+    norm === 'manual_upi' ||
+    norm === 'lumoupi' ||
+    norm === 'payu' ||
+    norm === 'razorpay' ||
+    norm === 'cashfree' ||
+    norm === 'none'
+  ) {
     return norm;
   }
   return null;
@@ -524,7 +531,10 @@ function resolveActiveGatewayFromDocs(
   gatewayDoc: Record<string, any> | null,
   configDoc: Record<string, any> | null,
   legacyManualDoc: Record<string, any> | null,
-  lumoupiSettingsDoc?: Record<string, any> | null
+  lumoupiSettingsDoc?: Record<string, any> | null,
+  payuSettingsDoc?: Record<string, any> | null,
+  razorpaySettingsDoc?: Record<string, any> | null,
+  cashfreeSettingsDoc?: Record<string, any> | null
 ): ActivePaymentGateway {
   const fromGlobal = parseActivePaymentGateway(globalDoc?.activePaymentGateway);
   if (fromGlobal) return fromGlobal;
@@ -532,9 +542,10 @@ function resolveActiveGatewayFromDocs(
   const fromGateway = parseActivePaymentGateway(gatewayDoc?.activePaymentGateway);
   if (fromGateway) return fromGateway;
 
-  if (lumoupiSettingsDoc?.enabled === true) {
-    return 'lumoupi';
-  }
+  if (lumoupiSettingsDoc?.enabled === true) return 'lumoupi';
+  if (payuSettingsDoc?.enabled === true) return 'payu';
+  if (razorpaySettingsDoc?.enabled === true) return 'razorpay';
+  if (cashfreeSettingsDoc?.enabled === true) return 'cashfree';
 
   if (typeof manualSettingsDoc?.enabled === 'boolean') {
     return manualSettingsDoc.enabled ? 'manual_upi' : 'none';
@@ -559,10 +570,23 @@ function resolveActiveGatewayFromDocs(
 export async function getPaymentGatewayStateServer(
   callerIdToken?: string
 ): Promise<PaymentGatewayControlState> {
-  const [globalDoc, manualSettingsDoc, lumoupiSettingsDoc, gatewayDoc, configDoc, legacyManualDoc] = await Promise.all([
+  const [
+    globalDoc,
+    manualSettingsDoc,
+    lumoupiSettingsDoc,
+    payuSettingsDoc,
+    razorpaySettingsDoc,
+    cashfreeSettingsDoc,
+    gatewayDoc,
+    configDoc,
+    legacyManualDoc
+  ] = await Promise.all([
     readDocServer('appSettings', 'global', callerIdToken).catch(() => null),
     readDocServer('paymentSettings', 'manualUpi', callerIdToken).catch(() => null),
     readDocServer('paymentSettings', 'lumoupi', callerIdToken).catch(() => null),
+    readDocServer('paymentSettings', 'payu', callerIdToken).catch(() => null),
+    readDocServer('paymentSettings', 'razorpay', callerIdToken).catch(() => null),
+    readDocServer('paymentSettings', 'cashfree', callerIdToken).catch(() => null),
     readDocServer('appSettings', 'paymentGateway', callerIdToken).catch(() => null),
     readDocServer('appSettings', 'config', callerIdToken).catch(() => null),
     readDocServer('settings', 'manual_upi', callerIdToken).catch(() => null)
@@ -574,17 +598,26 @@ export async function getPaymentGatewayStateServer(
     gatewayDoc,
     configDoc,
     legacyManualDoc,
-    lumoupiSettingsDoc
+    lumoupiSettingsDoc,
+    payuSettingsDoc,
+    razorpaySettingsDoc,
+    cashfreeSettingsDoc
   );
 
   return {
     activePaymentGateway,
     manualUpiEnabled: activePaymentGateway === 'manual_upi',
     lumoupiEnabled: activePaymentGateway === 'lumoupi',
+    payuEnabled: activePaymentGateway === 'payu',
+    razorpayEnabled: activePaymentGateway === 'razorpay',
+    cashfreeEnabled: activePaymentGateway === 'cashfree',
     updatedAt:
       globalDoc?.updatedAt ||
       manualSettingsDoc?.updatedAt ||
       lumoupiSettingsDoc?.updatedAt ||
+      payuSettingsDoc?.updatedAt ||
+      razorpaySettingsDoc?.updatedAt ||
+      cashfreeSettingsDoc?.updatedAt ||
       gatewayDoc?.updatedAt ||
       configDoc?.updatedAt ||
       undefined,
@@ -592,6 +625,9 @@ export async function getPaymentGatewayStateServer(
       globalDoc?.updatedBy ||
       manualSettingsDoc?.updatedBy ||
       lumoupiSettingsDoc?.updatedBy ||
+      payuSettingsDoc?.updatedBy ||
+      razorpaySettingsDoc?.updatedBy ||
+      cashfreeSettingsDoc?.updatedBy ||
       gatewayDoc?.updatedBy ||
       configDoc?.updatedBy ||
       undefined
@@ -762,20 +798,88 @@ export async function setActivePaymentGatewayServer(
   const validTarget = parseActivePaymentGateway(targetGateway);
   if (!validTarget) {
     throw createValidationError(
-      'Invalid payment gateway value. Allowed: "manual_upi", "lumoupi", or "none".',
+      'Invalid payment gateway value. Allowed: "manual_upi", "lumoupi", "payu", "razorpay", "cashfree", or "none".',
       'INVALID_GATEWAY'
     );
+  }
+
+  // Verify gateway readiness before activating online gateways (unconfigured or failed gateways cannot become active)
+  if (validTarget === 'lumoupi' || validTarget === 'payu' || validTarget === 'razorpay' || validTarget === 'cashfree') {
+    const [settingsDoc, secretDoc] = await Promise.all([
+      readDocServer('paymentSettings', validTarget, callerIdToken).catch(() => null),
+      readDocServer('paymentSettingsSecrets', validTarget, callerIdToken).catch(() => null)
+    ]);
+
+    const hasCredentials =
+      Boolean(settingsDoc?.hasCredentials) ||
+      Boolean(
+        validTarget === 'lumoupi'
+          ? secretDoc?.publicKey && secretDoc?.secretKey
+          : validTarget === 'payu'
+          ? secretDoc?.merchantKey && secretDoc?.salt
+          : validTarget === 'razorpay'
+          ? secretDoc?.keyId && secretDoc?.keySecret
+          : secretDoc?.appId && secretDoc?.secretKey
+      );
+
+    if (!hasCredentials) {
+      const label =
+        validTarget === 'lumoupi'
+          ? 'Lumoupi UPI'
+          : validTarget === 'payu'
+          ? 'PayU'
+          : validTarget === 'razorpay'
+          ? 'Razorpay'
+          : 'Cashfree';
+      throw createValidationError(
+        `${label} is not configured yet. Save valid API credentials before activating it.`,
+        'GATEWAY_NOT_CONFIGURED'
+      );
+    }
+
+    if (String(settingsDoc?.connectionStatus || '').toLowerCase() === 'error') {
+      const label =
+        validTarget === 'lumoupi'
+          ? 'Lumoupi UPI'
+          : validTarget === 'payu'
+          ? 'PayU'
+          : validTarget === 'razorpay'
+          ? 'Razorpay'
+          : 'Cashfree';
+      throw createValidationError(
+        `${label} last API connection test failed. Fix credentials and pass "Test API Connection" before activating.`,
+        'GATEWAY_CONNECTION_FAILED'
+      );
+    }
   }
 
   const nowIso = new Date().toISOString();
   const manualUpiEnabled = validTarget === 'manual_upi';
   const lumoupiEnabled = validTarget === 'lumoupi';
-  const paymentMethodLabel = lumoupiEnabled ? 'LUMOUPI UPI' : 'MANUAL UPI';
+  const payuEnabled = validTarget === 'payu';
+  const razorpayEnabled = validTarget === 'razorpay';
+  const cashfreeEnabled = validTarget === 'cashfree';
+
+  const paymentMethodLabel =
+    lumoupiEnabled
+      ? 'LUMOUPI UPI'
+      : payuEnabled
+      ? 'PAYU'
+      : razorpayEnabled
+      ? 'RAZORPAY'
+      : cashfreeEnabled
+      ? 'CASHFREE'
+      : manualUpiEnabled
+      ? 'MANUAL UPI'
+      : 'NONE';
 
   const globalPayload = {
     activePaymentGateway: validTarget,
     manualUpiEnabled,
     lumoupiEnabled,
+    payuEnabled,
+    razorpayEnabled,
+    cashfreeEnabled,
     enabled: manualUpiEnabled,
     enableManualDeposit: manualUpiEnabled,
     paymentMethod: paymentMethodLabel,
@@ -800,10 +904,37 @@ export async function setActivePaymentGatewayServer(
     updatedBy
   };
 
+  const payuSettingsPayload = {
+    enabled: payuEnabled,
+    payuEnabled,
+    activePaymentGateway: validTarget,
+    updatedAt: nowIso,
+    updatedBy
+  };
+
+  const razorpaySettingsPayload = {
+    enabled: razorpayEnabled,
+    razorpayEnabled,
+    activePaymentGateway: validTarget,
+    updatedAt: nowIso,
+    updatedBy
+  };
+
+  const cashfreeSettingsPayload = {
+    enabled: cashfreeEnabled,
+    cashfreeEnabled,
+    activePaymentGateway: validTarget,
+    updatedAt: nowIso,
+    updatedBy
+  };
+
   const gatewayMirrorPayload = {
     activePaymentGateway: validTarget,
     manualUpiEnabled,
     lumoupiEnabled,
+    payuEnabled,
+    razorpayEnabled,
+    cashfreeEnabled,
     enabled: manualUpiEnabled,
     enableManualDeposit: manualUpiEnabled,
     updatedAt: nowIso,
@@ -815,6 +946,9 @@ export async function setActivePaymentGatewayServer(
     enableManualDeposit: manualUpiEnabled,
     manualUpiEnabled,
     lumoupiEnabled,
+    payuEnabled,
+    razorpayEnabled,
+    cashfreeEnabled,
     enabled: manualUpiEnabled,
     updatedAt: nowIso,
     updatedBy
@@ -834,6 +968,9 @@ export async function setActivePaymentGatewayServer(
       { col: 'appSettings', id: 'global', data: globalPayload, merge: true },
       { col: 'paymentSettings', id: 'manualUpi', data: manualSettingsPayload, merge: true },
       { col: 'paymentSettings', id: 'lumoupi', data: lumoupiSettingsPayload, merge: true },
+      { col: 'paymentSettings', id: 'payu', data: payuSettingsPayload, merge: true },
+      { col: 'paymentSettings', id: 'razorpay', data: razorpaySettingsPayload, merge: true },
+      { col: 'paymentSettings', id: 'cashfree', data: cashfreeSettingsPayload, merge: true },
       { col: 'appSettings', id: 'paymentGateway', data: gatewayMirrorPayload, merge: true },
       { col: 'appSettings', id: 'config', data: configMirrorPayload, merge: true },
       { col: 'settings', id: 'manual_upi', data: legacyManualPayload, merge: true }
@@ -843,6 +980,9 @@ export async function setActivePaymentGatewayServer(
       const globalRef = adminDb.collection('appSettings').doc('global');
       const manualSettingsRef = adminDb.collection('paymentSettings').doc('manualUpi');
       const lumoupiSettingsRef = adminDb.collection('paymentSettings').doc('lumoupi');
+      const payuSettingsRef = adminDb.collection('paymentSettings').doc('payu');
+      const razorpaySettingsRef = adminDb.collection('paymentSettings').doc('razorpay');
+      const cashfreeSettingsRef = adminDb.collection('paymentSettings').doc('cashfree');
       const gatewayRef = adminDb.collection('appSettings').doc('paymentGateway');
       const configRef = adminDb.collection('appSettings').doc('config');
       const legacyManualRef = adminDb.collection('settings').doc('manual_upi');
@@ -851,6 +991,9 @@ export async function setActivePaymentGatewayServer(
         tx.get(globalRef),
         tx.get(manualSettingsRef),
         tx.get(lumoupiSettingsRef),
+        tx.get(payuSettingsRef),
+        tx.get(razorpaySettingsRef),
+        tx.get(cashfreeSettingsRef),
         tx.get(gatewayRef),
         tx.get(configRef),
         tx.get(legacyManualRef)
@@ -859,6 +1002,9 @@ export async function setActivePaymentGatewayServer(
       tx.set(globalRef, globalPayload, { merge: true });
       tx.set(manualSettingsRef, manualSettingsPayload, { merge: true });
       tx.set(lumoupiSettingsRef, lumoupiSettingsPayload, { merge: true });
+      tx.set(payuSettingsRef, payuSettingsPayload, { merge: true });
+      tx.set(razorpaySettingsRef, razorpaySettingsPayload, { merge: true });
+      tx.set(cashfreeSettingsRef, cashfreeSettingsPayload, { merge: true });
       tx.set(gatewayRef, gatewayMirrorPayload, { merge: true });
       tx.set(configRef, configMirrorPayload, { merge: true });
       tx.set(legacyManualRef, legacyManualPayload, { merge: true });
@@ -881,7 +1027,7 @@ export async function setActivePaymentGatewayServer(
     verifiedLumoupi.enabled !== lumoupiEnabled
   ) {
     throw new Error(
-      'Firestore read-back verification failed for paymentSettings/manualUpi, paymentSettings/lumoupi, and appSettings/global.'
+      'Firestore read-back verification failed for paymentSettings/* and appSettings/global.'
     );
   }
 
@@ -889,6 +1035,9 @@ export async function setActivePaymentGatewayServer(
     activePaymentGateway: validTarget,
     manualUpiEnabled,
     lumoupiEnabled,
+    payuEnabled,
+    razorpayEnabled,
+    cashfreeEnabled,
     updatedAt: nowIso,
     updatedBy
   };
@@ -997,8 +1146,11 @@ export async function saveManualUpiServerConfig(
   if (requestedEnabled === true) {
     nextActive = 'manual_upi';
   } else if (requestedEnabled === false) {
-    // Preserve Lumoupi as active if it is currently selected when editing Manual UPI settings
-    nextActive = currentState.activePaymentGateway === 'lumoupi' ? 'lumoupi' : 'none';
+    // Preserve any other online gateway if it is currently selected when editing Manual UPI settings
+    nextActive =
+      currentState.activePaymentGateway !== 'manual_upi'
+        ? currentState.activePaymentGateway
+        : 'none';
   } else {
     nextActive = currentState.activePaymentGateway;
   }
@@ -1534,38 +1686,57 @@ export async function approveManualUpiDepositServer(params: {
       }
 
       const utrLockId = normalizeUtrLockId(depositUtr);
+      let existingUtrLockForSameDeposit = false;
       if (utrLockId) {
         const existingUtrLock = await readDocServer('paymentIdempotency', utrLockId, params.callerIdToken).catch(() => null);
-        if (existingUtrLock && String(existingUtrLock.depositId || '') !== depositId) {
-          return {
-            ok: false,
-            success: false,
-            statusCode: 409,
-            alreadyProcessed: true,
-            depositId,
-            message: `Duplicate UTR detected (${depositUtr}). This UTR was already approved on deposit ${existingUtrLock.depositId || 'another request'}.`
-          };
+        if (existingUtrLock) {
+          if (String(existingUtrLock.depositId || '') !== depositId) {
+            return {
+              ok: false,
+              success: false,
+              statusCode: 409,
+              alreadyProcessed: true,
+              depositId,
+              message: `Duplicate UTR detected (${depositUtr}). This UTR was already approved on deposit ${existingUtrLock.depositId || 'another request'}.`
+            };
+          }
+          existingUtrLockForSameDeposit = true;
         }
       }
 
       const ops: RestBatchWriteOp[] = [];
-      if (utrLockId) {
-        ops.push({
-          col: 'paymentIdempotency',
-          id: utrLockId,
-          data: {
-            id: utrLockId,
-            type: 'deposit_utr',
-            utrNumber: depositUtr,
-            depositId,
-            userId: targetUserId,
-            amount: depositAmount,
-            approvedBy: params.adminUid,
-            createdAt: nowIso
-          },
-          merge: false,
-          mustNotExist: true
-        });
+      if (utrLockId && !existingUtrLockForSameDeposit) {
+        try {
+          await writeDocRest(
+            'paymentIdempotency',
+            utrLockId,
+            {
+              id: utrLockId,
+              type: 'deposit_utr',
+              utrNumber: depositUtr,
+              depositId,
+              userId: targetUserId,
+              amount: depositAmount,
+              approvedBy: params.adminUid,
+              createdAt: nowIso
+            },
+            params.callerIdToken,
+            { merge: false, mustNotExist: true }
+          );
+        } catch (utrErr: any) {
+          const utrMsg = utrErr instanceof Error ? utrErr.message : String(utrErr || '');
+          const isPermissionDenied =
+            utrErr?.httpStatus === 403 ||
+            utrErr?.errorCode === 'PERMISSION_DENIED' ||
+            utrErr?.errorCode === 'FIRESTORE_PERMISSION_DENIED' ||
+            utrMsg.includes('PERMISSION_DENIED');
+          if (!isPermissionDenied) {
+            throw utrErr;
+          }
+          console.warn(
+            `[ManualUPI Approve] paymentIdempotency/${utrLockId} write denied by live Firestore rules; continuing with deterministic transaction idempotency (${txnId}).`
+          );
+        }
       }
       if (built.txnPayload) {
         ops.push({

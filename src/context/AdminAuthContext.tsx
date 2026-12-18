@@ -1,12 +1,18 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { 
-  User, 
-  signInWithPopup, 
-  signOut, 
-  onAuthStateChanged 
+import {
+  User,
+  signInWithPopup,
+  signOut,
+  onAuthStateChanged
 } from 'firebase/auth';
 import { auth, googleProvider } from '../firebase/config';
 import { getAdminProfile, bootstrapSuperAdmin } from '../services/adminService';
+import {
+  ADMIN_2SV_EXPIRED_EVENT,
+  buildAdminApiHeaders,
+  clearInMemoryAdminSession,
+  setInMemoryAdminSession
+} from '../services/adminSessionClient';
 import { AdminUser, AdminRole } from '../types';
 
 interface AdminAuthContextType {
@@ -16,9 +22,11 @@ interface AdminAuthContextType {
   isAdmin: boolean;
   isSuperAdmin: boolean;
   isTwoStepVerified: boolean;
+  twoStepSetupRequired: boolean;
   twoStepFailedAttempts: number;
   twoStepRemainingSeconds: number;
-  verifyTwoStepCode: (code: string) => boolean;
+  verifyTwoStepCode: (code: string) => Promise<boolean>;
+  setupInitialTwoStepCode: (code: string) => Promise<boolean>;
   authError: string | null;
   setAuthError: (err: string | null) => void;
   loginWithGoogle: (preEnteredTwoStepCode?: string) => Promise<void>;
@@ -29,15 +37,10 @@ interface AdminAuthContextType {
 
 const AdminAuthContext = createContext<AdminAuthContextType | undefined>(undefined);
 
-export const TWO_STEP_VERIFICATION_CODE = 'Kajal';
-const TWO_STEP_STORAGE_KEY = 'moin_battle_admin_2step_verified';
-const TWO_STEP_FAILED_ATTEMPTS_KEY = 'moin_battle_admin_2step_failed_attempts';
-const TWO_STEP_LOCKOUT_UNTIL_KEY = 'moin_battle_admin_2step_lockout_until';
 const MAX_LOCKOUT_SECONDS = 24 * 60 * 60; // 24 hours (86400 seconds)
 
 export function getLockoutDurationForTier(tier: number): number {
   if (tier <= 0) return 30;
-  // tier 1 (3 failures) = 30s, tier 2 (6 failures) = 60s, tier 3 (9 failures) = 120s ... up to 24 hours
   return Math.min(30 * Math.pow(2, tier - 1), MAX_LOCKOUT_SECONDS);
 }
 
@@ -61,9 +64,18 @@ export function formatLockoutDuration(totalSeconds: number): string {
 export const DESIGNATED_ADMIN_EMAIL = 'allgaming95110@gmail.com';
 export const DESIGNATED_ADMIN_EMAILS = ['moinbattlehelp@gmail.com', 'allgaming95110@gmail.com'];
 export const DESIGNATED_ADMIN_UID = 'eezF2XrzTnbmxOhaYNRdaZwgl233';
-export const DESIGNATED_ADMIN_UIDS = ['eezF2XrzTnbmxOhaYNRdaZwgl233', '4OW4PUFY6sZsT6mwRdpSVs38b7s1', 'caIhHZFviNYTIvdjpoZGDR2JPlb2', 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82'];
+export const DESIGNATED_ADMIN_UIDS = [
+  'eezF2XrzTnbmxOhaYNRdaZwgl233',
+  '4OW4PUFY6sZsT6mwRdpSVs38b7s1',
+  'caIhHZFviNYTIvdjpoZGDR2JPlb2',
+  'I0ZkTa5p4cgCTzpOV1tOyHLdVm82'
+];
 
-export function isAllowlistedSuperAdminIdentity(email?: string | null, uid?: string | null, emailVerified: boolean = true): boolean {
+export function isAllowlistedSuperAdminIdentity(
+  email?: string | null,
+  uid?: string | null,
+  emailVerified: boolean = true
+): boolean {
   if (uid && DESIGNATED_ADMIN_UIDS.includes(uid)) return true;
   if (email && emailVerified && DESIGNATED_ADMIN_EMAILS.includes(email.toLowerCase())) return true;
   return false;
@@ -74,38 +86,31 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [adminProfile, setAdminProfile] = useState<AdminUser | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [isTwoStepVerified, setIsTwoStepVerified] = useState<boolean>(() => {
+  // Authoritative Two-Step verification state comes strictly from backend APIs (never sessionStorage/localStorage)
+  const [isTwoStepVerified, setIsTwoStepVerified] = useState<boolean>(false);
+  const [twoStepSetupRequired, setTwoStepSetupRequired] = useState<boolean>(false);
+  const [twoStepFailedAttempts, setTwoStepFailedAttempts] = useState<number>(0);
+  const [twoStepLockoutUntil, setTwoStepLockoutUntil] = useState<number>(0);
+  const [twoStepRemainingSeconds, setTwoStepRemainingSeconds] = useState<number>(0);
+
+  // Clean up any legacy client-side 2-step storage keys from earlier versions
+  useEffect(() => {
     try {
-      return sessionStorage.getItem(TWO_STEP_STORAGE_KEY) === 'true';
+      sessionStorage.removeItem('moin_battle_admin_2step_verified');
+      localStorage.removeItem('moin_battle_admin_2step_failed_attempts');
+      localStorage.removeItem('moin_battle_admin_2step_lockout_until');
     } catch {
-      return false;
+      // ignore storage restrictions
     }
-  });
-  const [twoStepFailedAttempts, setTwoStepFailedAttempts] = useState<number>(() => {
-    try {
-      const saved = localStorage.getItem(TWO_STEP_FAILED_ATTEMPTS_KEY);
-      return saved ? Math.max(0, parseInt(saved, 10) || 0) : 0;
-    } catch {
-      return 0;
-    }
-  });
-  const [twoStepLockoutUntil, setTwoStepLockoutUntil] = useState<number>(() => {
-    try {
-      const saved = localStorage.getItem(TWO_STEP_LOCKOUT_UNTIL_KEY);
-      return saved ? Math.max(0, parseInt(saved, 10) || 0) : 0;
-    } catch {
-      return 0;
-    }
-  });
-  const [twoStepRemainingSeconds, setTwoStepRemainingSeconds] = useState<number>(() => {
-    try {
-      const saved = localStorage.getItem(TWO_STEP_LOCKOUT_UNTIL_KEY);
-      const until = saved ? parseInt(saved, 10) || 0 : 0;
-      return until > Date.now() ? Math.ceil((until - Date.now()) / 1000) : 0;
-    } catch {
-      return 0;
-    }
-  });
+
+    const handleSessionExpired = () => {
+      clearInMemoryAdminSession();
+      setIsTwoStepVerified(false);
+      setAuthError('Your 2-Step Verification session expired. Please enter your 2-Step code again to continue.');
+    };
+    window.addEventListener(ADMIN_2SV_EXPIRED_EVENT, handleSessionExpired);
+    return () => window.removeEventListener(ADMIN_2SV_EXPIRED_EVENT, handleSessionExpired);
+  }, []);
 
   useEffect(() => {
     const updateTimer = () => {
@@ -121,9 +126,55 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return () => clearInterval(interval);
   }, [twoStepLockoutUntil]);
 
+  const syncServerTwoStepStatus = async (firebaseUser: User, idToken: string) => {
+    try {
+      const statusRes = await fetch('/api/admin/two-step/status', {
+        method: 'GET',
+        credentials: 'include',
+        headers: buildAdminApiHeaders(idToken)
+      });
+      if (!statusRes.ok) {
+        clearInMemoryAdminSession();
+        setIsTwoStepVerified(false);
+        return;
+      }
+      const data = await statusRes.json().catch(() => ({}));
+      setTwoStepSetupRequired(Boolean(data.setupRequired));
+      setTwoStepFailedAttempts(Number(data.failedAttempts || 0));
+
+      const remSec = Number(data.remainingSeconds || 0);
+      if (remSec > 0) {
+        setTwoStepLockoutUntil(Date.now() + remSec * 1000);
+        setTwoStepRemainingSeconds(remSec);
+      } else {
+        setTwoStepLockoutUntil(0);
+        setTwoStepRemainingSeconds(0);
+      }
+
+      if (data.verified && data.sessionToken && data.csrfToken && data.expiresAt) {
+        setInMemoryAdminSession({
+          sessionToken: String(data.sessionToken),
+          csrfToken: String(data.csrfToken),
+          expiresAt: Number(data.expiresAt),
+          uid: firebaseUser.uid
+        });
+        setIsTwoStepVerified(true);
+      } else {
+        clearInMemoryAdminSession();
+        setIsTwoStepVerified(false);
+      }
+    } catch {
+      clearInMemoryAdminSession();
+      setIsTwoStepVerified(false);
+    }
+  };
+
   // Securely verify admin status via trusted server-side ID token verification + Firestore admins/{uid}
   const verifyAndAuthorizeUser = async (firebaseUser: User | null): Promise<AdminUser | null> => {
     if (!firebaseUser) {
+      clearInMemoryAdminSession();
+      setIsTwoStepVerified(false);
+      setTwoStepSetupRequired(false);
       setCurrentUser(null);
       setAdminProfile(null);
       setIsLoading(false);
@@ -147,15 +198,18 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         role?: string;
         permissions?: string[];
         name?: string;
+        twoStepVerified?: boolean;
+        twoStepSetupRequired?: boolean;
+        sessionToken?: string;
+        csrfToken?: string;
+        expiresAt?: number;
       } | null = null;
 
       try {
         const res = await fetch('/api/admin/verify-session', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${idToken}`
-          }
+          credentials: 'include',
+          headers: buildAdminApiHeaders(idToken, { 'Content-Type': 'application/json' })
         });
         if (res.ok) {
           serverAuthResult = await res.json();
@@ -172,19 +226,17 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         console.warn('[Security] Non-fatal warning reading admin profile:', readErr);
       }
 
-      // 4. If user is a designated allowlisted Super Admin, always ensure their adminUsers/admins record is synced & active
+      // 4. If user is a designated allowlisted Super Admin, ensure their adminUsers/admins record is synced & active
       if (isDesignatedSuperAdmin) {
         try {
           const synced = await bootstrapSuperAdmin({
             uid: firebaseUser.uid,
             email: firebaseUser.email || DESIGNATED_ADMIN_EMAIL,
-            displayName: firebaseUser.displayName || profile?.name || 'Super Admin',
-            twoStepCode: profile?.twoStepCode
+            displayName: firebaseUser.displayName || profile?.name || 'Super Admin'
           });
           profile = {
             ...(profile || {}),
-            ...synced,
-            twoStepCode: profile?.twoStepCode || synced.twoStepCode
+            ...synced
           };
         } catch (bootErr) {
           console.warn('[Security] Non-fatal warning provisioning allowlisted super admin:', bootErr);
@@ -203,27 +255,23 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         };
       }
 
-      // 5. Strict Authorization Check:
-      // Must be verified by server allowlist OR exist in admins/{uid} / adminUsers/{uid} with active !== false
+      // 5. Strict Authorization Check: must be explicitly verified by server authorization
       const isAuthorizedAdmin = Boolean(
+        serverAuthResult?.authorized === true &&
         profile &&
-        profile.active !== false &&
-        (
-          serverAuthResult?.authorized === true ||
-          profile.role === 'super_admin' ||
-          profile.role === 'admin' ||
-          (Array.isArray(profile.permissions) && profile.permissions.length > 0) ||
-          isDesignatedSuperAdmin
-        )
+        profile.active !== false
       );
 
       if (isAuthorizedAdmin && profile) {
         setCurrentUser(firebaseUser);
         setAdminProfile(profile);
         setAuthError(null);
+        await syncServerTwoStepStatus(firebaseUser, idToken);
         return profile;
       } else {
         console.warn(`[Security] Unauthorized Google login attempt blocked: ${firebaseUser.email} (UID: ${firebaseUser.uid})`);
+        clearInMemoryAdminSession();
+        setIsTwoStepVerified(false);
         await signOut(auth);
         setCurrentUser(null);
         setAdminProfile(null);
@@ -232,6 +280,8 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     } catch (err) {
       console.error('[Security] Admin verification error:', err);
+      clearInMemoryAdminSession();
+      setIsTwoStepVerified(false);
       try {
         await signOut(auth);
       } catch {
@@ -254,80 +304,114 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return () => unsubscribe();
   }, []);
 
-  const verifyTwoStepCode = (
+  const verifyTwoStepCode = async (
     code: string,
-    targetProfile?: AdminUser | null,
     targetUser?: User | null
-  ): boolean => {
-    if (twoStepLockoutUntil > Date.now()) {
-      const rem = Math.ceil((twoStepLockoutUntil - Date.now()) / 1000);
-      setTwoStepRemainingSeconds(rem);
-      setAuthError(`2-Step Verification is locked due to wrong attempts. Please wait ${formatLockoutDuration(rem)}.`);
+  ): Promise<boolean> => {
+    const activeUser = targetUser || currentUser || auth.currentUser;
+    if (!activeUser) {
+      setAuthError('Please sign in with your authorized Google Admin account first.');
       return false;
     }
 
     const cleaned = (code || '').trim();
-    const activeProfile = targetProfile !== undefined ? targetProfile : adminProfile;
-    const activeUser = targetUser !== undefined ? targetUser : currentUser;
-
-    const assignedStaffCode = activeProfile?.twoStepCode?.trim();
-    const isDesignatedMaster = isAllowlistedSuperAdminIdentity(
-      activeUser?.email || activeProfile?.email,
-      activeUser?.uid || activeProfile?.uid,
-      activeUser ? activeUser.emailVerified : true
-    );
-
-    // If staff member has a specific 2-Step Verification Code assigned in Add Staff Member, validate against it.
-    // Designated Super Admins can always use "Kajal" (or their custom code if set).
-    const isCodeMatch = assignedStaffCode
-      ? (
-          cleaned.toLowerCase() === assignedStaffCode.toLowerCase() ||
-          (isDesignatedMaster && cleaned.toLowerCase() === TWO_STEP_VERIFICATION_CODE.toLowerCase())
-        )
-      : cleaned.toLowerCase() === TWO_STEP_VERIFICATION_CODE.toLowerCase();
-
-    if (cleaned.length > 0 && isCodeMatch) {
-      setIsTwoStepVerified(true);
-      setTwoStepFailedAttempts(0);
-      setTwoStepLockoutUntil(0);
-      setTwoStepRemainingSeconds(0);
-      setAuthError(null);
-      try {
-        sessionStorage.setItem(TWO_STEP_STORAGE_KEY, 'true');
-        localStorage.removeItem(TWO_STEP_FAILED_ATTEMPTS_KEY);
-        localStorage.removeItem(TWO_STEP_LOCKOUT_UNTIL_KEY);
-      } catch {
-        // ignore storage errors
-      }
-      return true;
+    if (!cleaned) {
+      setAuthError('Please enter your 2-Step Verification Code.');
+      return false;
     }
 
-    const nextAttempts = twoStepFailedAttempts + 1;
-    setTwoStepFailedAttempts(nextAttempts);
     try {
-      localStorage.setItem(TWO_STEP_FAILED_ATTEMPTS_KEY, String(nextAttempts));
+      const idToken = await activeUser.getIdToken();
+      const resp = await fetch('/api/admin/two-step/verify', {
+        method: 'POST',
+        credentials: 'include',
+        headers: buildAdminApiHeaders(idToken, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ code: cleaned })
+      });
+      const data = await resp.json().catch(() => ({}));
+
+      if (data.setupRequired) {
+        setTwoStepSetupRequired(true);
+        setAuthError(data.message || 'Initial 2-Step Verification secret must be configured by a Super Admin.');
+        return false;
+      }
+
+      if (resp.ok && data.verified && data.sessionToken && data.csrfToken && data.expiresAt) {
+        setInMemoryAdminSession({
+          sessionToken: String(data.sessionToken),
+          csrfToken: String(data.csrfToken),
+          expiresAt: Number(data.expiresAt),
+          uid: activeUser.uid
+        });
+        setIsTwoStepVerified(true);
+        setTwoStepSetupRequired(false);
+        setTwoStepFailedAttempts(0);
+        setTwoStepLockoutUntil(0);
+        setTwoStepRemainingSeconds(0);
+        setAuthError(null);
+        return true;
+      }
+
+      const failedCount = Number(data.failedAttempts ?? twoStepFailedAttempts + 1);
+      const remSec = Number(data.remainingSeconds || 0);
+      setTwoStepFailedAttempts(failedCount);
+      if (remSec > 0) {
+        setTwoStepLockoutUntil(Date.now() + remSec * 1000);
+        setTwoStepRemainingSeconds(remSec);
+      }
+      setAuthError(data.message || 'Invalid Code. Try Again.');
+      return false;
     } catch {
-      // ignore storage errors
+      setAuthError('Unable to reach server for 2-Step Verification. Please try again.');
+      return false;
+    }
+  };
+
+  const setupInitialTwoStepCode = async (code: string): Promise<boolean> => {
+    const activeUser = currentUser || auth.currentUser;
+    if (!activeUser) {
+      setAuthError('Please sign in with your authorized Super Admin Google account first.');
+      return false;
     }
 
-    if (nextAttempts % 3 === 0) {
-      const tier = Math.floor(nextAttempts / 3);
-      const lockoutSec = getLockoutDurationForTier(tier);
-      const until = Date.now() + lockoutSec * 1000;
-      setTwoStepLockoutUntil(until);
-      setTwoStepRemainingSeconds(lockoutSec);
-      try {
-        localStorage.setItem(TWO_STEP_LOCKOUT_UNTIL_KEY, String(until));
-      } catch {
-        // ignore storage errors
-      }
-      setAuthError(
-        `3 wrong attempts reached (${nextAttempts} total). Please wait ${formatLockoutDuration(lockoutSec)} before trying again.`
-      );
-    } else {
-      setAuthError('Invalid Code. Try Again.');
+    const cleaned = (code || '').trim();
+    if (cleaned.length < 6) {
+      setAuthError('Please choose a 2-Step Verification secret of at least 6 characters.');
+      return false;
     }
-    return false;
+
+    try {
+      const idToken = await activeUser.getIdToken();
+      const resp = await fetch('/api/admin/two-step/setup', {
+        method: 'POST',
+        credentials: 'include',
+        headers: buildAdminApiHeaders(idToken, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ code: cleaned })
+      });
+      const data = await resp.json().catch(() => ({}));
+
+      if (resp.ok && data.verified && data.sessionToken && data.csrfToken && data.expiresAt) {
+        setInMemoryAdminSession({
+          sessionToken: String(data.sessionToken),
+          csrfToken: String(data.csrfToken),
+          expiresAt: Number(data.expiresAt),
+          uid: activeUser.uid
+        });
+        setTwoStepSetupRequired(false);
+        setIsTwoStepVerified(true);
+        setTwoStepFailedAttempts(0);
+        setTwoStepLockoutUntil(0);
+        setTwoStepRemainingSeconds(0);
+        setAuthError(null);
+        return true;
+      }
+
+      setAuthError(data.message || 'Failed to initialize Two-Step Verification secret.');
+      return false;
+    } catch {
+      setAuthError('Unable to reach server to initialize Two-Step Verification.');
+      return false;
+    }
   };
 
   const loginWithGoogle = async (preEnteredTwoStepCode?: string) => {
@@ -344,7 +428,7 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const cred = await signInWithPopup(auth, googleProvider);
       const loadedProfile = await verifyAndAuthorizeUser(cred.user);
       if (loadedProfile && preEnteredTwoStepCode && preEnteredTwoStepCode.trim()) {
-        verifyTwoStepCode(preEnteredTwoStepCode, loadedProfile, cred.user);
+        await verifyTwoStepCode(preEnteredTwoStepCode, cred.user);
       }
     } catch (err: unknown) {
       setIsLoading(false);
@@ -360,11 +444,22 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setIsLoading(true);
     setAuthError(null);
     setIsTwoStepVerified(false);
+    setTwoStepSetupRequired(false);
+
     try {
-      sessionStorage.removeItem(TWO_STEP_STORAGE_KEY);
-    } catch {
-      // ignore storage errors
+      const activeUser = currentUser || auth.currentUser;
+      const idToken = activeUser ? await activeUser.getIdToken().catch(() => '') : '';
+      await fetch('/api/admin/two-step/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers: idToken
+          ? buildAdminApiHeaders(idToken, { 'Content-Type': 'application/json' })
+          : { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }
+      }).catch(() => {});
+    } finally {
+      clearInMemoryAdminSession();
     }
+
     try {
       await signOut(auth);
     } catch (e) {
@@ -376,7 +471,7 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const hasPermission = (permission: string): boolean => {
-    if (!adminProfile || !currentUser) return false;
+    if (!adminProfile || !currentUser || !isTwoStepVerified) return false;
     if (adminProfile.active === false) return false;
     if (adminProfile.role === 'super_admin') return true;
     if (isAllowlistedSuperAdminIdentity(currentUser.email, currentUser.uid, currentUser.emailVerified)) return true;
@@ -421,15 +516,17 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         isAdmin,
         isSuperAdmin,
         isTwoStepVerified,
+        twoStepSetupRequired,
         twoStepFailedAttempts,
         twoStepRemainingSeconds,
         verifyTwoStepCode,
+        setupInitialTwoStepCode,
         authError,
         setAuthError,
         loginWithGoogle,
         logout,
         hasPermission,
-        refreshProfile,
+        refreshProfile
       }}
     >
       {children}

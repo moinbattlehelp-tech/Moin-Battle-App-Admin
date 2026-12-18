@@ -67,7 +67,8 @@ import {
   getTournamentModeTab,
   isBooyahPrizeMatch,
   getWinnerTeamSize,
-  calculatePerWinnerPrize,
+  calculateCsBooyahMetrics,
+  getBooyahPayoutBreakdown,
   formatDisplayName,
   getAllowedTournamentModes,
   getAllowedTournamentFormats,
@@ -250,6 +251,7 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
     prizePool: 1200,
     booyahPrize: 0,
     booyahPrizeEnabled: false,
+    platformChargePerUser: 10,
     perKillReward: 25,
     totalSlots: 48,
     tournamentStatus: 'Upcoming' as TournamentStatus,
@@ -1058,8 +1060,19 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
         prevFmtLower.includes('lone wolf');
       const nextPerKill = isBooyah ? 0 : (prev.perKillReward || 25);
       const nextBooyahEnabled = isBooyah ? true : (wasBooyahOnly ? false : Boolean(prev.booyahPrizeEnabled));
+      const safeFee = prev.isFreeMatch ? 0 : Math.max(0, Number(prev.entryFee) || 0);
+      const nextCharge = isBooyah
+        ? (safeFee === 0 ? 0 : Math.max(0, Number(prev.platformChargePerUser ?? 10) || 0))
+        : (prev.platformChargePerUser ?? 10);
+      const csMetrics = isBooyah
+        ? calculateCsBooyahMetrics({
+            entryFee: safeFee,
+            totalSlots: defaultSlots,
+            chargePerUser: nextCharge
+          })
+        : null;
       const nextBooyahPrize = isBooyah
-        ? (prev.booyahPrize || 500)
+        ? (csMetrics ? csMetrics.booyahPrizePerWinner : 80)
         : (nextBooyahEnabled ? Math.max(0, Number(prev.booyahPrize) || 0) : 0);
       return {
         ...prev,
@@ -1071,7 +1084,10 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
         perKillReward: nextPerKill,
         booyahPrizeEnabled: nextBooyahEnabled,
         booyahPrize: nextBooyahPrize,
-        prizePool: isBooyah ? nextBooyahPrize : (nextPerKill * defaultSlots) + (nextBooyahEnabled ? nextBooyahPrize : 0),
+        platformChargePerUser: nextCharge,
+        prizePool: isBooyah
+          ? (csMetrics ? csMetrics.autoPrizePool : 0)
+          : (nextPerKill * defaultSlots) + (nextBooyahEnabled ? nextBooyahPrize : 0),
         mode: opt?.group || (isCs ? 'CS' : isLw ? 'Lone Wolf' : 'Battle Royale')
       };
     });
@@ -1119,6 +1135,18 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
       setCreateContextMode(baseMode);
     }
 
+    const initialEntryFee = isFreeCreate ? 0 : 50;
+    const initialSlots = opt?.defaultSlots || (baseMode === 'BR' ? 48 : 4);
+    const initialChargePerUser = isBooyah ? (isFreeCreate ? 0 : 10) : 0;
+    const initialCsMetrics = isBooyah
+      ? calculateCsBooyahMetrics({
+          entryFee: initialEntryFee,
+          totalSlots: initialSlots,
+          chargePerUser: initialChargePerUser,
+          customPrizePool: isFreeCreate ? (isSundayCreate ? 400 : 200) : undefined
+        })
+      : null;
+
     setEditingTournament(null);
     setFormData({
       tournamentName: autoName,
@@ -1138,14 +1166,15 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
       matchDate: defaultDate,
       matchTime: '19:00',
       registrationDeadline: `${defaultDate} 18:30`,
-      entryFee: isFreeCreate ? 0 : 50,
+      entryFee: initialEntryFee,
       prizePool: isBooyah
-        ? (isSundayCreate ? 1000 : 500)
-        : (isFreeCreate ? 10 : isSundayCreate ? 30 : 25) * (opt?.defaultSlots || (baseMode === 'BR' ? 48 : 4)),
+        ? (initialCsMetrics ? initialCsMetrics.effectivePrizePool : 0)
+        : (isFreeCreate ? 10 : isSundayCreate ? 30 : 25) * initialSlots,
       booyahPrizeEnabled: isBooyah,
-      booyahPrize: isBooyah ? (isSundayCreate ? 1000 : 500) : 0,
+      booyahPrize: isBooyah ? (initialCsMetrics ? initialCsMetrics.booyahPrizePerWinner : 0) : 0,
+      platformChargePerUser: initialChargePerUser,
       perKillReward: isBooyah ? 0 : isFreeCreate ? 10 : isSundayCreate ? 30 : 25,
-      totalSlots: opt?.defaultSlots || (baseMode === 'BR' ? 48 : 4),
+      totalSlots: initialSlots,
       tournamentStatus: 'Upcoming',
       roomId: '',
       roomPassword: '',
@@ -1188,6 +1217,19 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
         ? 'Sunday Special'
         : modeTab
     );
+    const editBooyahBreakdown = modeTab !== 'BR' ? getBooyahPayoutBreakdown(t) : null;
+    const inferredChargePerUser =
+      modeTab !== 'BR'
+        ? t.platformChargePerUser !== undefined
+          ? Math.max(0, Number(t.platformChargePerUser) || 0)
+          : editBooyahBreakdown && Number(t.totalSlots) > 0
+          ? Math.max(
+              0,
+              Math.round(((editBooyahBreakdown.prizePool - editBooyahBreakdown.totalPayout) / Number(t.totalSlots)) * 100) / 100
+            )
+          : 0
+        : 0;
+
     setEditingTournament(t);
     setFormData({
       tournamentName: t.tournamentName,
@@ -1213,8 +1255,9 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
             : Number(t.booyahPrize || 0) > 0,
       booyahPrize:
         modeTab !== 'BR'
-          ? (t.booyahPrize || (isBooyah ? t.prizePool : 500))
+          ? (editBooyahBreakdown ? editBooyahBreakdown.perWinner : 0)
           : (t.booyahPrizeEnabled === false ? 0 : Number(t.booyahPrize || 0)),
+      platformChargePerUser: inferredChargePerUser,
       perKillReward: isBooyah ? 0 : t.perKillReward,
       totalSlots: t.totalSlots,
       tournamentStatus: t.tournamentStatus || 'Upcoming',
@@ -1424,14 +1467,22 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
         fmtSubmitLower.includes('lone wolf');
       const finalBooyahEnabled = isSubmitBooyahOnly ? true : Boolean(matchDetailsOnly.booyahPrizeEnabled);
       const finalBooyahPrize = finalBooyahEnabled
-        ? Math.max(0, Number(isSubmitBooyahOnly ? (matchDetailsOnly.booyahPrize || matchDetailsOnly.prizePool) : matchDetailsOnly.booyahPrize) || 0)
+        ? Math.max(0, Number(matchDetailsOnly.booyahPrize) || 0)
         : 0;
 
+      const { platformChargePerUser: rawChargePerUser, ...restMatchDetails } = matchDetailsOnly;
+
       const payloadToSave = {
-        ...matchDetailsOnly,
+        ...restMatchDetails,
         entryFee: safeEntryFee,
         booyahPrizeEnabled: finalBooyahEnabled,
         booyahPrize: finalBooyahPrize,
+        ...(isSubmitBooyahOnly
+          ? {
+              booyahPrizeMode: 'per_winner' as const,
+              platformChargePerUser: Math.max(0, Number(rawChargePerUser) || 0)
+            }
+          : {}),
         isFreeMatch: finalIsFreeMatch,
         isSundaySpecial: finalIsSundaySpecial,
         matchCategory: finalMatchCategory,
@@ -1959,9 +2010,10 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
                 <div className="p-4 space-y-3">
                   {(() => {
                     const isBooyah = isBooyahPrizeMatch(t);
-                    const booyahPrizeVal = t.booyahPrize || t.prizePool;
-                    const winnerTeamSize = getWinnerTeamSize(t);
-                    const perWinnerVal = calculatePerWinnerPrize(booyahPrizeVal, winnerTeamSize);
+                    const booyahBreakdown = getBooyahPayoutBreakdown(t);
+                    const winnerTeamSize = booyahBreakdown.winnerCount;
+                    const perWinnerVal = booyahBreakdown.perWinner;
+                    const totalBooyahPayout = booyahBreakdown.totalPayout;
                     const hasBrBooyah = !isBooyah && Boolean(t.booyahPrizeEnabled) && Number(t.booyahPrize || 0) > 0;
                     return (
                       <div className="space-y-1.5">
@@ -1974,21 +2026,30 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
                           </div>
                           <div>
                             <div className="text-[10px] uppercase font-bold text-slate-500">
-                              {isBooyah ? 'Booyah Prize' : 'Prize Pool'}
+                              Prize Pool
                             </div>
                             <div className="text-xs font-bold text-emerald-400 mt-0.5 font-mono">
-                              ₹{isBooyah ? booyahPrizeVal : t.prizePool}
+                              ₹{t.prizePool}
                             </div>
                           </div>
                           <div>
                             <div className="text-[10px] uppercase font-bold text-slate-500">
-                              {isBooyah ? (winnerTeamSize > 1 ? `${winnerTeamSize} Winners` : '1 Winner') : 'Per Kill'}
+                              {isBooyah ? 'Booyah Prize' : 'Per Kill'}
                             </div>
                             <div className="text-xs font-bold text-amber-400 mt-0.5 font-mono">
-                              {isBooyah ? (winnerTeamSize > 1 ? `₹${perWinnerVal} each` : `₹${booyahPrizeVal}`) : `₹${t.perKillReward}`}
+                              {isBooyah ? (winnerTeamSize > 1 ? `₹${perWinnerVal} each` : `₹${perWinnerVal}`) : `₹${t.perKillReward}`}
                             </div>
                           </div>
                         </div>
+                        {isBooyah && (
+                          <div className="flex items-center justify-between px-3 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px]">
+                            <span className="text-amber-300 font-bold flex items-center gap-1.5">
+                              <Crown className="w-3.5 h-3.5 text-amber-400" />
+                              {winnerTeamSize} Winner{winnerTeamSize > 1 ? 's' : ''} · ₹{perWinnerVal} / user
+                            </span>
+                            <span className="font-mono font-bold text-emerald-300">Payout ₹{totalBooyahPayout}</span>
+                          </div>
+                        )}
                         {hasBrBooyah && (
                           <div className="flex items-center justify-between px-3 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px]">
                             <span className="text-amber-300 font-bold flex items-center gap-1.5">
@@ -2406,9 +2467,10 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
             {(() => {
               const modeLabel = getTournamentModeTab(liveResultsTournament);
               const isClashOrLone = isBooyahPrizeMatch(liveResultsTournament);
-              const booyahPrizeVal = liveResultsTournament.booyahPrize || liveResultsTournament.prizePool || 500;
-              const teamWinnerLimit = getWinnerTeamSize(liveResultsTournament);
-              const perWinnerShare = calculatePerWinnerPrize(booyahPrizeVal, teamWinnerLimit);
+              const booyahBreakdown = getBooyahPayoutBreakdown(liveResultsTournament);
+              const booyahPrizeVal = booyahBreakdown.totalPayout;
+              const teamWinnerLimit = booyahBreakdown.winnerCount;
+              const perWinnerShare = booyahBreakdown.perWinner;
               const selectedWinnersCount = livePlayers.filter(
                 (p) => p.rank === 1 && (p.positionPrize || 0) > 0
               ).length;
@@ -2432,7 +2494,7 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
                         </h3>
                         <p className="text-xs text-slate-400">
                           {formatDisplayName(liveResultsTournament.tournamentName)} · {isClashOrLone ? (
-                            <>Total Prize: <strong className="text-emerald-400">₹{booyahPrizeVal}</strong> · {teamWinnerLimit} Winner{teamWinnerLimit > 1 ? 's' : ''} (<strong className="text-amber-400">₹{perWinnerShare}</strong> each)</>
+                            <>Pool: <strong className="text-emerald-400">₹{booyahBreakdown.prizePool}</strong> · Booyah: <strong className="text-amber-400">₹{perWinnerShare}</strong> each · {teamWinnerLimit} Winner{teamWinnerLimit > 1 ? 's' : ''} (Total Payout: <strong className="text-emerald-400">₹{booyahPrizeVal}</strong>)</>
                           ) : (
                             <>Per Kill: <strong className="text-amber-400">₹{liveResultsTournament.perKillReward}</strong> · Pool: <strong className="text-emerald-400">₹{liveResultsTournament.prizePool}</strong></>
                           )}
@@ -2455,11 +2517,11 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
                         <div>
                           {teamWinnerLimit === 1 ? (
                             <>
-                              <strong>{modeLabel} 1vs1 Mode (1 Winner):</strong> Select <strong>1 Winner</strong> below. Full prize <strong className="text-emerald-400">₹{booyahPrizeVal}</strong> goes to their winning wallet.
+                              <strong>{modeLabel} 1vs1 Mode (1 Winner):</strong> Select <strong>1 Winner</strong> below. Booyah prize <strong className="text-emerald-400">₹{perWinnerShare}</strong> goes to their winning wallet.
                             </>
                           ) : (
                             <>
-                              <strong>{modeLabel} {teamWinnerLimit}vs{teamWinnerLimit} Mode ({teamWinnerLimit} Winners):</strong> Select <strong>{teamWinnerLimit} Winning Team Players</strong> below. Total ₹{booyahPrizeVal} prize automatically splits equally: <strong className="text-emerald-400">₹{perWinnerShare} × {teamWinnerLimit} = ₹{booyahPrizeVal}</strong>!
+                              <strong>{modeLabel} {teamWinnerLimit}vs{teamWinnerLimit} Mode ({teamWinnerLimit} Winners):</strong> Select <strong>{teamWinnerLimit} Winning Team Players</strong> below. Each winner gets <strong className="text-emerald-400">₹{perWinnerShare}</strong> (<strong className="text-emerald-400">₹{perWinnerShare} × {teamWinnerLimit} = ₹{booyahPrizeVal}</strong> total payout)!
                             </>
                           )}
                         </div>
@@ -2583,8 +2645,8 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
                                                   return {
                                                     ...p,
                                                     rank: 1,
-                                                    positionPrize: booyahPrizeVal,
-                                                    finalPrize: booyahPrizeVal,
+                                                    positionPrize: perWinnerShare,
+                                                    finalPrize: perWinnerShare,
                                                     kills: 0,
                                                     perKillReward: 0
                                                   };
@@ -2909,17 +2971,46 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
                     checked={formData.isFreeMatch}
                     onChange={(e) => {
                       const checked = e.target.checked;
-                      setFormData((prev) => ({
-                        ...prev,
-                        isFreeMatch: checked,
-                        entryFee: checked ? 0 : (prev.entryFee === 0 ? 50 : prev.entryFee),
-                        matchCategory: prev.isSundaySpecial ? 'sunday_special' : checked ? 'free_match' : 'regular',
-                        specialTag: prev.isSundaySpecial ? 'SUNDAY SPECIAL' : checked ? 'FREE MATCH' : '',
-                        tournamentName: buildMatchTitle(prev.format, prev.matchNumber || 1, {
+                      setFormData((prev) => {
+                        const fmtL = (prev.format || '').toLowerCase();
+                        const isPrevBooyah =
+                          fmtL.includes('clash squad') ||
+                          /^cs(\b|_|-)/.test(fmtL.trim()) ||
+                          fmtL.includes('lone wolf');
+                        const nextFee = checked ? 0 : (prev.entryFee === 0 ? 50 : prev.entryFee);
+                        const nextCharge = isPrevBooyah
+                          ? checked
+                            ? 0
+                            : (prev.platformChargePerUser || 10)
+                          : prev.platformChargePerUser;
+                        const nextMetrics = isPrevBooyah
+                          ? calculateCsBooyahMetrics({
+                              entryFee: nextFee,
+                              totalSlots: Math.max(0, Number(prev.totalSlots) || 0),
+                              chargePerUser: nextCharge,
+                              customPrizePool: checked ? Math.max(0, Number(prev.prizePool) || 0) : undefined
+                            })
+                          : null;
+                        return {
+                          ...prev,
                           isFreeMatch: checked,
-                          isSundaySpecial: prev.isSundaySpecial
-                        })
-                      }));
+                          entryFee: nextFee,
+                          ...(isPrevBooyah && nextMetrics
+                            ? {
+                                platformChargePerUser: nextCharge,
+                                prizePool: nextMetrics.effectivePrizePool,
+                                booyahPrize: nextMetrics.booyahPrizePerWinner,
+                                perKillReward: 0
+                              }
+                            : {}),
+                          matchCategory: prev.isSundaySpecial ? 'sunday_special' : checked ? 'free_match' : 'regular',
+                          specialTag: prev.isSundaySpecial ? 'SUNDAY SPECIAL' : checked ? 'FREE MATCH' : '',
+                          tournamentName: buildMatchTitle(prev.format, prev.matchNumber || 1, {
+                            isFreeMatch: checked,
+                            isSundaySpecial: prev.isSundaySpecial
+                          })
+                        };
+                      });
                     }}
                     className="w-4 h-4 accent-teal-500 rounded cursor-pointer"
                   />
@@ -3158,19 +3249,35 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
                 const isCs = fmtLower.includes('clash squad') || /^cs(\b|_|-)/.test(fmtLower.trim());
                 const isLw = fmtLower.includes('lone wolf');
                 const isBooyahMode = isCs || isLw;
-                const teamWinners = getWinnerTeamSize({
-                  format: formData.format,
-                  tournamentName: formData.tournamentName,
-                  tournamentType: formData.tournamentType,
-                  totalSlots: formData.totalSlots,
-                  mode: formData.mode
+                const slotsVal = Math.max(0, Number(formData.totalSlots) || 0);
+                const teamWinners = isBooyahMode
+                  ? slotsVal >= 2
+                    ? Math.max(1, Math.floor(slotsVal / 2))
+                    : getWinnerTeamSize({
+                        format: formData.format,
+                        tournamentName: formData.tournamentName,
+                        tournamentType: formData.tournamentType,
+                        totalSlots: formData.totalSlots,
+                        mode: formData.mode
+                      })
+                  : 1;
+                const entryFeeVal = Math.max(0, Number(formData.entryFee) || 0);
+                const chargePerUserVal = Math.max(0, Number(formData.platformChargePerUser) || 0);
+                const csMetrics = calculateCsBooyahMetrics({
+                  entryFee: entryFeeVal,
+                  totalSlots: slotsVal,
+                  winnerCount: teamWinners,
+                  chargePerUser: chargePerUserVal,
+                  customPrizePool: Math.max(0, Number(formData.prizePool) || 0)
                 });
-                const totalBooyah = Number(formData.booyahPrize || formData.prizePool || 0);
-                const splitPerWinner = calculatePerWinnerPrize(totalBooyah, teamWinners);
+                const currentBooyahPerWinner = Math.max(0, Number(formData.booyahPrize) || 0);
+                const currentTotalPayout = Math.round(currentBooyahPerWinner * teamWinners * 100) / 100;
+                const isCustomCsPrizePool = csMetrics.effectivePrizePool !== csMetrics.autoPrizePool;
+                const isCustomCsBooyah = currentBooyahPerWinner !== csMetrics.booyahPrizePerWinner;
 
                 return (
                   <div className="space-y-3">
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div className={isBooyahMode ? 'grid grid-cols-2 sm:grid-cols-3 gap-3' : 'grid grid-cols-2 sm:grid-cols-4 gap-3'}>
                       <div>
                         <label className="block text-[11px] font-bold text-slate-300 uppercase tracking-wider mb-1">
                           Entry Fee (₹) {formData.isFreeMatch || Number(formData.entryFee) === 0 ? '· FREE' : '· PAID'}
@@ -3178,31 +3285,114 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
                         <input
                           type="number"
                           min="0"
-                          value={formData.entryFee}
+                          placeholder="0"
+                          value={formData.entryFee === 0 ? '' : formData.entryFee}
                           onChange={(e) => {
-                            const val = Math.max(0, Number(e.target.value) || 0);
+                            const val = e.target.value === '' ? 0 : Math.max(0, Number(e.target.value) || 0);
                             const isFree = val === 0;
-                            setFormData((prev) => ({
-                              ...prev,
-                              entryFee: val,
-                              isFreeMatch: isFree,
-                              matchCategory: prev.isSundaySpecial ? 'sunday_special' : isFree ? 'free_match' : 'regular',
-                              specialTag: prev.isSundaySpecial
-                                ? 'SUNDAY SPECIAL'
-                                : isFree
-                                ? 'FREE MATCH'
-                                : prev.specialTag?.toUpperCase() === 'FREE MATCH'
-                                ? ''
-                                : prev.specialTag
-                            }));
+                            setFormData((prev) => {
+                              const currentCharge = Math.max(0, Number(prev.platformChargePerUser ?? 10) || 0);
+                              const nextSlots = Math.max(0, Number(prev.totalSlots) || 0);
+                              const nextMetrics = isBooyahMode
+                                ? calculateCsBooyahMetrics({
+                                    entryFee: val,
+                                    totalSlots: nextSlots,
+                                    chargePerUser: isFree ? 0 : currentCharge
+                                  })
+                                : null;
+                              return {
+                                ...prev,
+                                entryFee: val,
+                                isFreeMatch: isFree,
+                                ...(isBooyahMode && nextMetrics
+                                  ? {
+                                      prizePool: nextMetrics.autoPrizePool,
+                                      booyahPrize: nextMetrics.booyahPrizePerWinner,
+                                      perKillReward: 0
+                                    }
+                                  : {}),
+                                matchCategory: prev.isSundaySpecial ? 'sunday_special' : isFree ? 'free_match' : 'regular',
+                                specialTag: prev.isSundaySpecial
+                                  ? 'SUNDAY SPECIAL'
+                                  : isFree
+                                  ? 'FREE MATCH'
+                                  : prev.specialTag?.toUpperCase() === 'FREE MATCH'
+                                  ? ''
+                                  : prev.specialTag
+                              };
+                            });
                           }}
                           className="w-full px-3 py-2 bg-[#090c13] border border-slate-800 rounded-xl text-xs text-white focus:outline-none focus:border-emerald-500 font-mono"
                         />
                       </div>
 
-                      {/* Booyah Prize vs Per Kill Reward */}
+                      {/* CS & Lone Wolf Calculator Fields vs BR Fields */}
                       {isBooyahMode ? (
                         <>
+                          <div>
+                            <label className="block text-[11px] font-bold text-emerald-400 uppercase tracking-wider mb-1">
+                              Prize Pool (₹)
+                            </label>
+                            <input
+                              type="number"
+                              min="0"
+                              placeholder="0"
+                              value={formData.prizePool === 0 ? '' : formData.prizePool}
+                              onChange={(e) => {
+                                const val = e.target.value === '' ? 0 : Math.max(0, Number(e.target.value) || 0);
+                                setFormData((prev) => {
+                                  const nextSlots = Math.max(0, Number(prev.totalSlots) || 0);
+                                  const nextCharge = Math.max(0, Number(prev.platformChargePerUser) || 0);
+                                  const nextMetrics = calculateCsBooyahMetrics({
+                                    entryFee: Math.max(0, Number(prev.entryFee) || 0),
+                                    totalSlots: nextSlots,
+                                    chargePerUser: nextCharge,
+                                    customPrizePool: val
+                                  });
+                                  return {
+                                    ...prev,
+                                    prizePool: val,
+                                    booyahPrize: nextMetrics.booyahPrizePerWinner,
+                                    perKillReward: 0
+                                  };
+                                });
+                              }}
+                              className="w-full px-3 py-2 bg-[#090c13] border border-emerald-500/40 rounded-xl text-xs text-emerald-300 focus:outline-none focus:border-emerald-400 font-mono font-bold"
+                            />
+                          </div>
+
+                          <div>
+                            <label className="block text-[11px] font-bold text-rose-400 uppercase tracking-wider mb-1">
+                              Charge / User (₹)
+                            </label>
+                            <input
+                              type="number"
+                              min="0"
+                              placeholder="0"
+                              value={formData.platformChargePerUser === 0 ? '' : formData.platformChargePerUser}
+                              onChange={(e) => {
+                                const val = e.target.value === '' ? 0 : Math.max(0, Number(e.target.value) || 0);
+                                setFormData((prev) => {
+                                  const nextSlots = Math.max(0, Number(prev.totalSlots) || 0);
+                                  const currentPool = Math.max(0, Number(prev.prizePool) || 0);
+                                  const nextMetrics = calculateCsBooyahMetrics({
+                                    entryFee: Math.max(0, Number(prev.entryFee) || 0),
+                                    totalSlots: nextSlots,
+                                    chargePerUser: val,
+                                    customPrizePool: currentPool
+                                  });
+                                  return {
+                                    ...prev,
+                                    platformChargePerUser: val,
+                                    booyahPrize: nextMetrics.booyahPrizePerWinner,
+                                    perKillReward: 0
+                                  };
+                                });
+                              }}
+                              className="w-full px-3 py-2 bg-[#090c13] border border-rose-500/40 rounded-xl text-xs text-rose-300 focus:outline-none focus:border-rose-400 font-mono font-bold"
+                            />
+                          </div>
+
                           <div>
                             <label className="block text-[11px] font-bold text-amber-400 uppercase tracking-wider mb-1 flex items-center gap-1">
                               <Crown className="w-3.5 h-3.5" />
@@ -3211,15 +3401,15 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
                             <input
                               type="number"
                               min="0"
-                              value={formData.booyahPrize || formData.prizePool || 0}
+                              placeholder="0"
+                              value={formData.booyahPrize === 0 ? '' : formData.booyahPrize}
                               onChange={(e) => {
-                                const val = Number(e.target.value);
-                                setFormData({
-                                  ...formData,
+                                const val = e.target.value === '' ? 0 : Math.max(0, Number(e.target.value) || 0);
+                                setFormData((prev) => ({
+                                  ...prev,
                                   booyahPrize: val,
-                                  prizePool: val,
                                   perKillReward: 0
-                                });
+                                }));
                               }}
                               className="w-full px-3 py-2 bg-[#090c13] border border-amber-500/40 rounded-xl text-xs text-amber-300 focus:outline-none focus:border-amber-400 font-mono font-bold"
                             />
@@ -3287,18 +3477,30 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
                           type="number"
                           min="2"
                           max="100"
-                          placeholder="48"
+                          placeholder={isBooyahMode ? '8' : '48'}
                           value={formData.totalSlots === 0 ? '' : formData.totalSlots}
                           onChange={(e) => {
                             const val = e.target.value === '' ? 0 : Math.max(0, Number(e.target.value) || 0);
                             setFormData((prev) => {
+                              if (isBooyahMode) {
+                                const nextMetrics = calculateCsBooyahMetrics({
+                                  entryFee: prev.isFreeMatch ? 0 : Math.max(0, Number(prev.entryFee) || 0),
+                                  totalSlots: val,
+                                  chargePerUser: Math.max(0, Number(prev.platformChargePerUser) || 0)
+                                });
+                                return {
+                                  ...prev,
+                                  totalSlots: val,
+                                  prizePool: nextMetrics.autoPrizePool,
+                                  booyahPrize: nextMetrics.booyahPrizePerWinner,
+                                  perKillReward: 0
+                                };
+                              }
                               const brBooyah = prev.booyahPrizeEnabled ? Math.max(0, Number(prev.booyahPrize) || 0) : 0;
                               return {
                                 ...prev,
                                 totalSlots: val,
-                                ...(isBooyahMode
-                                  ? {}
-                                  : { prizePool: (Math.max(0, Number(prev.perKillReward) || 0) * val) + brBooyah })
+                                prizePool: (Math.max(0, Number(prev.perKillReward) || 0) * val) + brBooyah
                               };
                             });
                           }}
@@ -3434,16 +3636,87 @@ export const TournamentManagement: React.FC<TournamentManagementProps> = ({
                     )}
 
                     {isBooyahMode && (
-                      <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-[11px] text-amber-300 flex items-center gap-2">
-                        <Crown className="w-4 h-4 text-amber-400 shrink-0" />
-                        <span>
-                          <strong>{formatDisplayName(formData.format)}:</strong>{' '}
-                          {teamWinners === 1 ? (
-                            <>1 Winner gets the full <strong className="text-emerald-300">₹{totalBooyah}</strong> prize (Per Kill = ₹0).</>
-                          ) : (
-                            <><strong>{teamWinners} Winners</strong> on winning team get <strong className="text-emerald-300">₹{splitPerWinner} each</strong> ({teamWinners} × ₹{splitPerWinner} = ₹{totalBooyah} Total Prize).</>
-                          )}
-                        </span>
+                      <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-200 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Crown className="w-4 h-4 text-amber-400 shrink-0" />
+                            <span>
+                              <strong className="text-white">{formatDisplayName(formData.format)} Calculator:</strong>{' '}
+                              Prize Pool = <strong className="font-mono text-white">₹{entryFeeVal}</strong> ×{' '}
+                              <strong className="font-mono text-white">{slotsVal} Slots</strong> ={' '}
+                              <strong className="font-mono text-emerald-300">₹{csMetrics.autoPrizePool}</strong>
+                              {isCustomCsPrizePool && (
+                                <span className="text-amber-300 ml-1.5">
+                                  (Custom: ₹{csMetrics.effectivePrizePool})
+                                </span>
+                              )}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            {isCustomCsPrizePool && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const resetMetrics = calculateCsBooyahMetrics({
+                                    entryFee: entryFeeVal,
+                                    totalSlots: slotsVal,
+                                    winnerCount: teamWinners,
+                                    chargePerUser: chargePerUserVal
+                                  });
+                                  setFormData((prev) => ({
+                                    ...prev,
+                                    prizePool: resetMetrics.autoPrizePool,
+                                    booyahPrize: resetMetrics.booyahPrizePerWinner
+                                  }));
+                                }}
+                                className="px-2 py-0.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/30 text-[10px] font-bold text-emerald-200 cursor-pointer"
+                              >
+                                Reset Pool ₹{csMetrics.autoPrizePool}
+                              </button>
+                            )}
+                            {isCustomCsBooyah && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setFormData((prev) => ({
+                                    ...prev,
+                                    booyahPrize: csMetrics.booyahPrizePerWinner
+                                  }))
+                                }
+                                className="px-2 py-0.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-[10px] font-bold text-amber-200 cursor-pointer"
+                              >
+                                Reset Booyah ₹{csMetrics.booyahPrizePerWinner}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1.5 border-t border-amber-500/20 font-mono text-[11px]">
+                          <div className="px-2.5 py-1.5 rounded-lg bg-[#090c13]/80 border border-slate-800">
+                            <div className="text-[10px] font-sans text-slate-400">Winners ({teamWinners})</div>
+                            <div className="font-bold text-white">
+                              ₹{csMetrics.effectivePrizePool} / {teamWinners} = ₹{csMetrics.grossPerWinner}
+                            </div>
+                          </div>
+                          <div className="px-2.5 py-1.5 rounded-lg bg-[#090c13]/80 border border-slate-800">
+                            <div className="text-[10px] font-sans text-slate-400">Total Charge</div>
+                            <div className="font-bold text-rose-300">
+                              -₹{chargePerUserVal} × {slotsVal} = -₹{csMetrics.totalCharge}
+                            </div>
+                          </div>
+                          <div className="px-2.5 py-1.5 rounded-lg bg-[#090c13]/80 border border-amber-500/30">
+                            <div className="text-[10px] font-sans text-amber-300">Booyah Prize / Winner</div>
+                            <div className="font-bold text-amber-300">
+                              ₹{currentBooyahPerWinner} each
+                            </div>
+                          </div>
+                          <div className="px-2.5 py-1.5 rounded-lg bg-[#090c13]/80 border border-emerald-500/30">
+                            <div className="text-[10px] font-sans text-emerald-300">Total Winner Payout</div>
+                            <div className="font-bold text-emerald-300">
+                              {teamWinners} × ₹{currentBooyahPerWinner} = ₹{currentTotalPayout}
+                            </div>
+                          </div>
+                        </div>
                       </div>
                     )}
                   </div>

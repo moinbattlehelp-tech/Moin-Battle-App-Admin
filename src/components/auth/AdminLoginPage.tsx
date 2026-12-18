@@ -20,8 +20,11 @@ export const AdminLoginPage: React.FC = () => {
   const { 
     currentUser, 
     isAdmin, 
+    isSuperAdmin,
     loginWithGoogle, 
     verifyTwoStepCode, 
+    setupInitialTwoStepCode,
+    twoStepSetupRequired,
     twoStepFailedAttempts,
     twoStepRemainingSeconds,
     logout, 
@@ -31,13 +34,16 @@ export const AdminLoginPage: React.FC = () => {
   } = useAdminAuth();
 
   const [verificationCode, setVerificationCode] = useState('');
-  // Default to true so the typed 2-step verification code text is clearly visible
-  const [showCodeText, setShowCodeText] = useState(true);
+  const [confirmSetupCode, setConfirmSetupCode] = useState('');
+  const [isVerifyingCode, setIsVerifyingCode] = useState(false);
+  // Mask typed 2-step verification code by default to prevent shoulder-surfing
+  const [showCodeText, setShowCodeText] = useState(false);
   const codeInputRef = useRef<HTMLInputElement>(null);
   const prevFailedAttemptsRef = useRef<number>(twoStepFailedAttempts);
 
   const isLockedOut = twoStepRemainingSeconds > 0;
   const isGoogleAuthenticatedStep = Boolean(currentUser && isAdmin);
+  const showInitialSetupFlow = isGoogleAuthenticatedStep && twoStepSetupRequired && isSuperAdmin;
 
   // Clear typed code and refocus input whenever a wrong 2-Step attempt is recorded
   useEffect(() => {
@@ -52,35 +58,57 @@ export const AdminLoginPage: React.FC = () => {
 
   // Clear stale lockout error once countdown finishes
   useEffect(() => {
-    if (!isLockedOut && authError && authError.includes('wrong attempts reached')) {
+    if (!isLockedOut && authError && authError.includes('wrong attempts')) {
       setAuthError(null);
     }
   }, [isLockedOut, authError, setAuthError]);
 
-  const handleTwoStepSubmit = (e: React.FormEvent) => {
+  const handleTwoStepSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isLockedOut) return;
-    const ok = verifyTwoStepCode(verificationCode);
-    if (!ok) {
-      setVerificationCode('');
-      setTimeout(() => {
-        codeInputRef.current?.focus();
-      }, 0);
+    if (isLockedOut || isVerifyingCode) return;
+
+    if (showInitialSetupFlow) {
+      const cleaned = verificationCode.trim();
+      if (cleaned.length < 6) {
+        setAuthError('2-Step Verification secret must be at least 6 characters.');
+        return;
+      }
+      if (cleaned !== confirmSetupCode.trim()) {
+        setAuthError('Both 2-Step Verification secret fields must match exactly.');
+        return;
+      }
+      setIsVerifyingCode(true);
+      try {
+        const ok = await setupInitialTwoStepCode(cleaned);
+        if (ok) {
+          setVerificationCode('');
+          setConfirmSetupCode('');
+        }
+      } finally {
+        setIsVerifyingCode(false);
+      }
+      return;
+    }
+
+    setIsVerifyingCode(true);
+    try {
+      const ok = await verifyTwoStepCode(verificationCode);
+      if (!ok) {
+        setVerificationCode('');
+        setTimeout(() => {
+          codeInputRef.current?.focus();
+        }, 0);
+      }
+    } finally {
+      setIsVerifyingCode(false);
     }
   };
 
   const handleGoogleLoginWithCode = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isLockedOut) return;
-    if (!verificationCode.trim()) {
-      setAuthError('Please enter the 2-Step Verification Code to continue.');
-      codeInputRef.current?.focus();
-      return;
-    }
+    if (isLockedOut || isVerifyingCode) return;
     const attemptsBefore = twoStepFailedAttempts;
-    await loginWithGoogle(verificationCode);
-    // If failed attempts increased or lockout triggered, effect clears & refocuses input
-    // while preserving twoStepFailedAttempts and twoStepRemainingSeconds state.
+    await loginWithGoogle(verificationCode.trim() || undefined);
     if (twoStepFailedAttempts > attemptsBefore) {
       setVerificationCode('');
     }
@@ -112,7 +140,7 @@ export const AdminLoginPage: React.FC = () => {
                 </span>
               </div>
               <p className="text-xs font-medium text-slate-400">
-                Authorized administrators only • 2-Step Verification Required
+                Authorized administrators only • Server-Verified 2-Step Login
               </p>
             </div>
           </div>
@@ -182,10 +210,16 @@ export const AdminLoginPage: React.FC = () => {
             onSubmit={isGoogleAuthenticatedStep ? handleTwoStepSubmit : handleGoogleLoginWithCode}
             className="space-y-4 text-left"
           >
+            {showInitialSetupFlow && (
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 leading-relaxed">
+                <strong>First-Time Security Setup:</strong> No server 2-Step Verification secret is configured yet. Create a strong secret (min 6 characters); it will be stored securely as a salted server hash.
+              </div>
+            )}
+
             <div>
               <div className="flex items-center justify-between mb-2">
                 <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
-                  2-Step Verification Code
+                  {showInitialSetupFlow ? 'Create 2-Step Verification Secret' : '2-Step Verification Code'}
                 </label>
                 {isLockedOut && (
                   <span className="text-[11px] font-semibold text-amber-400 font-bold">
@@ -201,7 +235,7 @@ export const AdminLoginPage: React.FC = () => {
                   ref={codeInputRef}
                   type={showCodeText ? 'text' : 'password'}
                   value={verificationCode}
-                  disabled={isLockedOut || isLoading}
+                  disabled={isLockedOut || isLoading || isVerifyingCode}
                   onChange={(e) => {
                     setVerificationCode(e.target.value);
                     if (authError) setAuthError(null);
@@ -209,6 +243,8 @@ export const AdminLoginPage: React.FC = () => {
                   placeholder={
                     isLockedOut
                       ? `Locked for ${formatLockoutDuration(twoStepRemainingSeconds)}...`
+                      : showInitialSetupFlow
+                      ? 'Enter new 2-step secret (min 6 chars)'
                       : 'Enter 2-step verification code'
                   }
                   autoComplete="off"
@@ -227,10 +263,35 @@ export const AdminLoginPage: React.FC = () => {
               </div>
             </div>
 
+            {showInitialSetupFlow && (
+              <div>
+                <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-2">
+                  Confirm 2-Step Verification Secret
+                </label>
+                <div className="relative">
+                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-emerald-400">
+                    <KeyRound className="w-4 h-4" />
+                  </div>
+                  <input
+                    type={showCodeText ? 'text' : 'password'}
+                    value={confirmSetupCode}
+                    disabled={isLoading || isVerifyingCode}
+                    onChange={(e) => {
+                      setConfirmSetupCode(e.target.value);
+                      if (authError) setAuthError(null);
+                    }}
+                    placeholder="Re-enter 2-step secret to confirm"
+                    autoComplete="off"
+                    className="w-full pl-10 pr-4 py-3 bg-[#141926] border border-slate-700/80 focus:border-emerald-500 rounded-xl text-sm font-bold text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 transition-all disabled:opacity-50"
+                  />
+                </div>
+              </div>
+            )}
+
             {isGoogleAuthenticatedStep ? (
               <button
                 type="submit"
-                disabled={isLoading || isLockedOut || !verificationCode.trim()}
+                disabled={isLoading || isVerifyingCode || isLockedOut || !verificationCode.trim()}
                 className="w-full py-3.5 px-5 bg-emerald-500 hover:bg-emerald-400 text-black font-extrabold text-sm rounded-2xl transition-all shadow-lg shadow-emerald-500/20 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.98]"
               >
                 {isLockedOut ? (
@@ -238,10 +299,20 @@ export const AdminLoginPage: React.FC = () => {
                     <Clock className="w-5 h-5" />
                     <span>Wait {formatLockoutDuration(twoStepRemainingSeconds)} to Retry</span>
                   </>
+                ) : isVerifyingCode ? (
+                  <>
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                    <span>Verifying on Server...</span>
+                  </>
+                ) : showInitialSetupFlow ? (
+                  <>
+                    <ShieldCheck className="w-5 h-5" />
+                    <span>Save Secret &amp; Enter Admin Panel</span>
+                  </>
                 ) : (
                   <>
                     <ShieldCheck className="w-5 h-5" />
-                    <span>Verify 2-Step Code & Enter Admin Panel</span>
+                    <span>Verify 2-Step Code &amp; Enter Admin Panel</span>
                   </>
                 )}
               </button>

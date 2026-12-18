@@ -28,22 +28,31 @@ export const AuditLogsView: React.FC<AuditLogsViewProps> = ({
   const filteredLogs = useMemo(() => {
     return logs.filter((l) => {
       const q = searchQuery.toLowerCase();
-      const matchesSearch = 
+      const actionType = String(l.actionType || 'ADMIN_ACTION');
+      const adminEmail = String(l.adminEmail || '—');
+      const targetRecordId = String(l.targetRecordId || '—');
+      const reason = String(l.reason || '');
+      const matchesSearch =
         !q ||
-        l.actionType.toLowerCase().includes(q) ||
-        l.adminEmail.toLowerCase().includes(q) ||
-        l.targetRecordId.toLowerCase().includes(q) ||
-        (l.reason && l.reason.toLowerCase().includes(q));
+        actionType.toLowerCase().includes(q) ||
+        adminEmail.toLowerCase().includes(q) ||
+        targetRecordId.toLowerCase().includes(q) ||
+        reason.toLowerCase().includes(q);
 
-      const matchesAction = actionFilter === 'all' || l.actionType === actionFilter;
+      const matchesAction = actionFilter === 'all' || actionType === actionFilter;
       return matchesSearch && matchesAction;
     });
   }, [logs, searchQuery, actionFilter]);
 
   const uniqueActions = useMemo(() => {
     const set = new Set<string>();
-    logs.forEach(l => set.add(l.actionType));
-    return Array.from(set);
+    logs.forEach((l) => {
+      const action = String(l.actionType || '').trim();
+      if (action) {
+        set.add(action);
+      }
+    });
+    return Array.from(set).sort();
   }, [logs]);
 
   return (
@@ -86,8 +95,8 @@ export const AuditLogsView: React.FC<AuditLogsViewProps> = ({
             onChange={(e) => setActionFilter(e.target.value)}
             className="px-3 py-2 bg-[#090c13] border border-slate-800 rounded-xl text-xs text-slate-300 focus:outline-none focus:border-purple-500 max-w-xs truncate"
           >
-            <option value="all">All Action Types</option>
-            {uniqueActions.map(action => (
+            <option key="all" value="all">All Action Types</option>
+            {uniqueActions.map((action) => (
               <option key={action} value={action}>{action}</option>
             ))}
           </select>
@@ -116,30 +125,30 @@ export const AuditLogsView: React.FC<AuditLogsViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                filteredLogs.map((log) => (
+                filteredLogs.map((log, idx) => (
                   <tr 
-                    key={log.id}
+                    key={log.id || `${log.timestamp || 'log'}_${idx}`}
                     onClick={() => setSelectedLog(log)}
                     className="hover:bg-slate-800/30 transition-colors cursor-pointer"
                   >
                     <td className="py-3 px-4">
                       <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-purple-500/10 text-purple-300 border border-purple-500/20">
-                        {log.actionType}
+                        {log.actionType || 'ADMIN_ACTION'}
                       </span>
                     </td>
 
                     <td className="py-3 px-4 font-sans">
                       <div className="font-semibold text-white text-xs truncate max-w-[150px]">
-                        {log.adminEmail}
+                        {log.adminEmail || '—'}
                       </div>
                       <div className="text-[10px] text-slate-500 font-mono truncate max-w-[150px]">
-                        {log.adminUid}
+                        {log.adminUid || 'system'}
                       </div>
                     </td>
 
                     <td className="py-3 px-4 text-xs text-slate-300 font-mono">
-                      <div className="text-white font-bold">{log.targetCollection}</div>
-                      <div className="text-[10px] text-slate-500 truncate max-w-[120px]">{log.targetRecordId}</div>
+                      <div className="text-white font-bold">{log.targetCollection || 'system'}</div>
+                      <div className="text-[10px] text-slate-500 truncate max-w-[120px]">{log.targetRecordId || '—'}</div>
                     </td>
 
                     <td className="py-3 px-4 font-sans text-xs text-slate-300 max-w-[200px] truncate">

@@ -104,6 +104,8 @@ export interface Tournament {
   prizePool: number;
   booyahPrize?: number;
   booyahPrizeEnabled?: boolean;
+  booyahPrizeMode?: 'per_winner' | 'total_team';
+  platformChargePerUser?: number;
   perKillReward: number;
   totalSlots: number;
   registeredCount: number;
@@ -325,7 +327,7 @@ export interface PaymentOrder {
   userName?: string;
   freeFireName?: string;
   freeFireUid?: string;
-  provider?: 'MANUAL_UPI' | 'LUMOUPI' | 'UPI' | string;
+  provider?: 'MANUAL_UPI' | 'LUMOUPI' | 'PAYU' | 'RAZORPAY' | 'CASHFREE' | 'UPI' | string;
   gatewayName?: string;
   orderId: string;
   paymentId?: string;
@@ -333,6 +335,13 @@ export interface PaymentOrder {
   utrNumber?: string;
   customerMobile?: string;
   paymentUrl?: string;
+  cfOrderId?: string;
+  paymentSessionId?: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  payuTxnId?: string;
+  payuMihpayId?: string;
+  checkoutPayload?: Record<string, unknown>;
   amount: number;
   currency: string;
   paymentMethod?: string;
@@ -393,17 +402,30 @@ export interface DepositRequest {
   raw?: Record<string, unknown>;
 }
 
-export type ActivePaymentGateway = 'manual_upi' | 'lumoupi' | 'none';
+export type ActivePaymentGateway =
+  | 'manual_upi'
+  | 'lumoupi'
+  | 'payu'
+  | 'razorpay'
+  | 'cashfree'
+  | 'none';
+
+export type PaymentGatewayEnvironment = 'sandbox' | 'production';
+
+export type PaymentGatewayConnectionStatus = 'untested' | 'connected' | 'error';
+
+export type LumoupiConnectionStatus = PaymentGatewayConnectionStatus;
 
 export interface PaymentGatewayControlState {
   activePaymentGateway: ActivePaymentGateway;
   manualUpiEnabled: boolean;
   lumoupiEnabled?: boolean;
+  payuEnabled?: boolean;
+  razorpayEnabled?: boolean;
+  cashfreeEnabled?: boolean;
   updatedAt?: string;
   updatedBy?: string;
 }
-
-export type LumoupiConnectionStatus = 'untested' | 'connected' | 'error';
 
 export interface LumoupiSettings {
   enabled: boolean;
@@ -418,7 +440,74 @@ export interface LumoupiSettings {
   apiBaseUrl: string;
   minDeposit: number;
   maxDeposit: number;
-  connectionStatus: LumoupiConnectionStatus;
+  connectionStatus: PaymentGatewayConnectionStatus;
+  connectionMessage?: string;
+  lastTestedAt?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface PayuSettings {
+  enabled: boolean;
+  payuEnabled?: boolean;
+  activePaymentGateway?: ActivePaymentGateway;
+  environment: PaymentGatewayEnvironment;
+  merchantKey: string;
+  merchantId?: string;
+  hasSecretKey: boolean;
+  secretKeyMasked?: string;
+  redirectUrl: string;
+  callbackUrl?: string;
+  webhookUrl?: string;
+  apiBaseUrl: string;
+  minDeposit: number;
+  maxDeposit: number;
+  connectionStatus: PaymentGatewayConnectionStatus;
+  connectionMessage?: string;
+  lastTestedAt?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface RazorpaySettings {
+  enabled: boolean;
+  razorpayEnabled?: boolean;
+  activePaymentGateway?: ActivePaymentGateway;
+  environment: PaymentGatewayEnvironment;
+  keyId: string;
+  hasSecretKey: boolean;
+  secretKeyMasked?: string;
+  hasWebhookSecret: boolean;
+  webhookSecretMasked?: string;
+  redirectUrl: string;
+  webhookUrl?: string;
+  apiBaseUrl: string;
+  minDeposit: number;
+  maxDeposit: number;
+  connectionStatus: PaymentGatewayConnectionStatus;
+  connectionMessage?: string;
+  lastTestedAt?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface CashfreeSettings {
+  enabled: boolean;
+  cashfreeEnabled?: boolean;
+  activePaymentGateway?: ActivePaymentGateway;
+  environment: PaymentGatewayEnvironment;
+  appId: string;
+  hasSecretKey: boolean;
+  secretKeyMasked?: string;
+  hasWebhookSecret: boolean;
+  webhookSecretMasked?: string;
+  apiVersion: string;
+  redirectUrl: string;
+  webhookUrl?: string;
+  apiBaseUrl: string;
+  minDeposit: number;
+  maxDeposit: number;
+  connectionStatus: PaymentGatewayConnectionStatus;
   connectionMessage?: string;
   lastTestedAt?: string;
   updatedAt?: string;

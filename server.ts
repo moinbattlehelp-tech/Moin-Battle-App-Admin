@@ -21,6 +21,31 @@ import {
   verifyLumoupiPaymentServer,
   handleLumoupiWebhookServer
 } from './src/services/lumoupiService';
+import {
+  getPayuAdminConfigServer,
+  savePayuAdminConfigServer,
+  testPayuConnectionServer,
+  createPayuOrderServer,
+  verifyPayuPaymentServer,
+  handlePayuCallbackOrWebhookServer
+} from './src/services/payuService';
+import {
+  getRazorpayAdminConfigServer,
+  saveRazorpayAdminConfigServer,
+  testRazorpayConnectionServer,
+  createRazorpayOrderServer,
+  verifyRazorpayPaymentServer,
+  handleRazorpayWebhookServer
+} from './src/services/razorpayService';
+import {
+  getCashfreeAdminConfigServer,
+  saveCashfreeAdminConfigServer,
+  testCashfreeConnectionServer,
+  createCashfreeOrderServer,
+  verifyCashfreePaymentServer,
+  handleCashfreeWebhookServer
+} from './src/services/cashfreeService';
+import { readDocGatewayServer } from './src/services/gatewayCreditHelper';
 import { db } from './src/firebase/config';
 import { doc, setDoc, getDoc, getDocs, collection, runTransaction, deleteField } from 'firebase/firestore';
 import admin from 'firebase-admin';
@@ -34,6 +59,34 @@ import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { getMessaging } from 'firebase-admin/messaging';
 import { getFirestore as getAdminFirestore, FieldValue } from 'firebase-admin/firestore';
 import firebaseConfig from './firebase-applet-config.json';
+import {
+  hashTwoStepSecret,
+  verifyTwoStepAgainstCandidates,
+  getEnvTwoStepSecrets,
+  setCachedGlobalTwoStepHash,
+  getCachedGlobalTwoStepHash,
+  setCachedStaffTwoStepHash,
+  getCachedStaffTwoStepHash,
+  getServerLockoutStatus,
+  recordFailedTwoStepAttempt,
+  clearLockoutState,
+  issueAdminTwoStepSession,
+  verifyAdminTwoStepToken,
+  revokeAdminTwoStepSessionById,
+  extractTwoStepSessionToken,
+  setTwoStepSessionCookie,
+  clearTwoStepSessionCookie,
+  getClientIp,
+  isApprovedOrigin,
+  validateCsrfProtection,
+  sanitizeRequestObject,
+  isSafeHttpUrl,
+  securityHeadersMiddleware,
+  recordServerSecurityAudit,
+  getRecentServerSecurityAudits,
+  hasAdminFinancialPermission,
+  type SecurityAuditEvent
+} from './src/server/adminSecurity';
 
 const adminCredential = {
   cert: (admin as unknown as { credential?: { cert?: typeof cert } })?.credential?.cert || cert
@@ -365,7 +418,12 @@ async function verifyAdminBearerToken(req: any): Promise<{
     return { authorized: false, isSuperAdmin: false, uid: '', email: '', name: '', role: '', permissions: [] };
   }
 
-  const decoded = await adminAuth.verifyIdToken(token);
+  let decoded: any;
+  try {
+    decoded = await adminAuth.verifyIdToken(token);
+  } catch {
+    return { authorized: false, isSuperAdmin: false, uid: '', email: '', name: '', role: '', permissions: [] };
+  }
   const uid = decoded.uid;
   const email = (decoded.email || '').toLowerCase();
   const emailVerified = decoded.email_verified === true;
@@ -471,9 +529,8 @@ function createRateLimiter(options: { windowMs: number; max: number; scope: stri
   return (req: any, res: any, next: any) => {
     const now = Date.now();
     const ip = String(req.headers['x-forwarded-for'] || req.ip || 'unknown').split(',')[0].trim();
-    const authHeader = String(req.headers?.authorization || '');
-    const tokenKey = authHeader.length > 20 ? authHeader.slice(-16) : 'anon';
-    const key = `${options.scope}:${ip}:${tokenKey}`;
+    // Key strictly by scope + client IP so rotating forged Authorization headers cannot bypass rate limits
+    const key = `${options.scope}:${ip}`;
 
     const timestamps = (rateLimitBuckets.get(key) || []).filter((ts) => now - ts < options.windowMs);
     if (timestamps.length >= options.max) {
@@ -517,41 +574,32 @@ async function startServer() {
   const app = express();
   const PORT = parseInt(process.env.PORT || '3000', 10);
 
-  // Hardened CORS: allow same-origin, configured origins, AI Studio preview hosts, and native mobile calls without Origin header
-  const extraAllowedOrigins = new Set(
-    (process.env.ALLOWED_ORIGINS || '')
-      .split(',')
-      .map((o) => o.trim().toLowerCase())
-      .filter(Boolean)
-  );
-  app.use(
-    cors({
+  app.set('trust proxy', 1);
+  app.use(securityHeadersMiddleware);
+
+  // Strict CORS: exact configured origins, same-origin host match, or non-browser requests without Origin header
+  app.use((req, res, next) => {
+    return cors({
       origin: (origin, callback) => {
-        if (!origin) return callback(null, true);
-        try {
-          const parsed = new URL(origin);
-          const host = parsed.hostname.toLowerCase();
-          if (
-            host === 'localhost' ||
-            host === '127.0.0.1' ||
-            host.endsWith('.run.app') ||
-            host.endsWith('.web.app') ||
-            host.endsWith('.firebaseapp.com') ||
-            extraAllowedOrigins.has(origin.toLowerCase())
-          ) {
-            return callback(null, true);
-          }
-        } catch {
-          // Invalid origin URL -> reject
+        if (isApprovedOrigin(origin, req)) {
+          return callback(null, true);
         }
         return callback(null, false);
       },
+      credentials: true,
       methods: ['GET', 'POST', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With']
-    })
-  );
+      allowedHeaders: [
+        'Content-Type',
+        'Authorization',
+        'X-Requested-With',
+        'X-Admin-2FA-Session',
+        'X-CSRF-Token'
+      ]
+    })(req, res, next);
+  });
 
   // Apply sliding-window rate limits to sensitive API namespaces
+  app.use('/api/admin/two-step', createRateLimiter({ windowMs: 60_000, max: 15, scope: 'admin_two_step' }));
   app.use('/api/privacy', createRateLimiter({ windowMs: 60_000, max: 60, scope: 'privacy_api' }));
   app.use('/api/payments', createRateLimiter({ windowMs: 60_000, max: 60, scope: 'payments_api' }));
   app.use('/api/webhooks', createRateLimiter({ windowMs: 60_000, max: 120, scope: 'webhooks_api' }));
@@ -580,9 +628,188 @@ async function startServer() {
     }
   }));
 
+  // Block prototype pollution keys across all parsed request payloads
+  app.use((req: any, _res, next) => {
+    if (req.body && typeof req.body === 'object') {
+      req.body = sanitizeRequestObject(req.body);
+    }
+    return next();
+  });
+
   function extractBearerToken(req: any): string {
     const authHeader = String(req.headers?.authorization || '');
     return authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  }
+
+  async function persistSecurityAuditToFirestore(
+    event: SecurityAuditEvent,
+    bearerToken?: string
+  ): Promise<void> {
+    try {
+      await writeDocWithAdminOrToken(
+        'auditLogs',
+        event.id,
+        {
+          adminUid: event.adminUid,
+          adminEmail: event.adminEmail,
+          action: event.action,
+          recordId: event.recordId,
+          status: event.status,
+          ip: event.ip,
+          userAgent: event.userAgent,
+          detail: event.detail,
+          timestamp: event.timestamp,
+          source: 'server_security'
+        },
+        bearerToken
+      );
+    } catch {
+      // Non-fatal fallback; event remains in server security audit ring buffer
+    }
+  }
+
+  async function resolveAdminTwoStepCandidates(
+    uid: string,
+    isSuperAdmin: boolean,
+    bearerToken?: string
+  ): Promise<{ candidates: string[]; setupRequired: boolean }> {
+    const candidates: string[] = [];
+
+    // 1. Environment-managed secrets (primary + previous for zero-downtime secret rotation)
+    const envSecrets = getEnvTwoStepSecrets();
+    for (const secret of envSecrets) {
+      candidates.push(secret);
+    }
+
+    // 2. Per-admin hashed secret (server cache or Firestore adminSecuritySecrets/{uid})
+    let staffHash = getCachedStaffTwoStepHash(uid);
+    if (!staffHash) {
+      const staffSecretDoc = await readDocWithAdminOrToken('adminSecuritySecrets', uid, bearerToken).catch(() => null);
+      if (staffSecretDoc?.codeHash && String(staffSecretDoc.codeHash).startsWith('scrypt:')) {
+        staffHash = String(staffSecretDoc.codeHash);
+        setCachedStaffTwoStepHash(uid, staffHash);
+      }
+    }
+    if (staffHash) {
+      candidates.push(staffHash);
+    }
+
+    // 3. Global hashed secret (for Super Admins or staff without an individual hash)
+    if (isSuperAdmin || !staffHash) {
+      let globalHash = getCachedGlobalTwoStepHash();
+      if (!globalHash) {
+        const globalSecretDoc = await readDocWithAdminOrToken('adminSecuritySecrets', 'global', bearerToken).catch(() => null);
+        if (globalSecretDoc?.codeHash && String(globalSecretDoc.codeHash).startsWith('scrypt:')) {
+          globalHash = String(globalSecretDoc.codeHash);
+          setCachedGlobalTwoStepHash(globalHash);
+        }
+      }
+      if (globalHash) {
+        candidates.push(globalHash);
+      }
+    }
+
+    // 4. Legacy hashed field in adminUsers/{uid} or admins/{uid} (only scrypt hashes; never hardcoded fallbacks)
+    if (!staffHash) {
+      const [adminUserDoc, legacyAdminDoc] = await Promise.all([
+        readDocWithAdminOrToken('adminUsers', uid, bearerToken).catch(() => null),
+        readDocWithAdminOrToken('admins', uid, bearerToken).catch(() => null)
+      ]);
+      const docHash = String(adminUserDoc?.twoStepCodeHash || legacyAdminDoc?.twoStepCodeHash || '').trim();
+      if (docHash.startsWith('scrypt:')) {
+        candidates.push(docHash);
+        setCachedStaffTwoStepHash(uid, docHash);
+      }
+    }
+
+    return {
+      candidates,
+      setupRequired: candidates.length === 0
+    };
+  }
+
+  function requireVerifiedTwoStepSession(
+    req: any,
+    res: any,
+    verification: {
+      authorized: boolean;
+      isSuperAdmin: boolean;
+      uid: string;
+      email: string;
+      permissions: string[];
+    },
+    options?: {
+      financialScope?: 'deposits' | 'withdrawals' | 'wallet' | 'gateway' | 'staff' | 'notifications';
+    }
+  ) {
+    const bearerToken = extractBearerToken(req);
+    const { token, source } = extractTwoStepSessionToken(req);
+    const check = verifyAdminTwoStepToken(token, verification.uid);
+
+    if (!check.valid) {
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'SECURITY_UNVERIFIED_SESSION_BLOCKED',
+        recordId: String(req.path || 'api'),
+        status: 'failure',
+        req,
+        detail: `Blocked ${req.method} ${req.path}: ${check.reason}`,
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken)
+      });
+      res.status(403).json({
+        ok: false,
+        status: 'FORBIDDEN',
+        errorCode: 'TWO_STEP_SESSION_REQUIRED',
+        reason: check.reason,
+        message: 'Server-verified 2-Step Verification session is required. Please verify your 2-Step code.'
+      });
+      return null;
+    }
+
+    const csrfCheck = validateCsrfProtection(req, check.session, source);
+    if (!csrfCheck.ok) {
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'SECURITY_CSRF_BLOCKED',
+        recordId: String(req.path || 'api'),
+        status: 'failure',
+        req,
+        detail: `Blocked ${req.method} ${req.path}: ${csrfCheck.reason}`,
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken)
+      });
+      res.status(403).json({
+        ok: false,
+        status: 'FORBIDDEN',
+        errorCode: 'CSRF_VALIDATION_FAILED',
+        reason: csrfCheck.reason,
+        message: 'CSRF security validation failed. Refresh the page and try again.'
+      });
+      return null;
+    }
+
+    if (options?.financialScope && !hasAdminFinancialPermission(verification, options.financialScope)) {
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'SECURITY_PRIVILEGE_DENIED',
+        recordId: String(req.path || 'api'),
+        status: 'failure',
+        req,
+        detail: `Blocked ${req.method} ${req.path}: missing ${options.financialScope} permission`,
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken)
+      });
+      res.status(403).json({
+        ok: false,
+        status: 'FORBIDDEN',
+        errorCode: 'INSUFFICIENT_PERMISSION',
+        message: `Insufficient privileges for ${options.financialScope} operation.`
+      });
+      return null;
+    }
+
+    return check.session;
   }
 
   // ----------------- MANUAL UPI PAYMENT HEALTH & PUBLIC SAFE CONFIG -----------------
@@ -627,7 +854,7 @@ async function startServer() {
   });
 
   // ----------------- SERVER-AUTHORITATIVE ATOMIC DEPOSIT APPROVAL & REJECTION -----------------
-  app.post('/api/deposits/:depositId/approve', async (req: any, res) => {
+  app.post(['/api/deposits/:depositId/approve', '/api/deposits/approve'], async (req: any, res) => {
     try {
       const verification = await verifyAdminBearerToken(req);
       if (!verification.authorized) {
@@ -637,20 +864,12 @@ async function startServer() {
           message: 'Unauthorized admin request.'
         });
       }
-      const hasDepositPerm =
-        verification.isSuperAdmin ||
-        verification.permissions.includes('all') ||
-        verification.permissions.includes('manage_deposits') ||
-        verification.permissions.includes('deposits');
-      if (!hasDepositPerm) {
-        return res.status(403).json({
-          ok: false,
-          status: 'FORBIDDEN',
-          message: 'Insufficient permissions to approve deposits.'
-        });
-      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'deposits'
+      });
+      if (!verifiedSession) return;
 
-      const depositId = String(req.params?.depositId || '').trim();
+      const depositId = String(req.params?.depositId || req.body?.depositId || '').trim();
       const adminRemark = String(req.body?.adminRemark ?? req.body?.remark ?? '').trim();
       const callerIdToken = extractBearerToken(req);
 
@@ -660,6 +879,17 @@ async function startServer() {
         adminEmail: verification.email || verification.uid,
         adminRemark,
         callerIdToken
+      });
+
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'DEPOSIT_APPROVE_ATTEMPT',
+        recordId: depositId,
+        status: result.ok ? 'success' : 'failure',
+        req,
+        detail: `Deposit ${depositId} approve result: ${result.status}`,
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, callerIdToken)
       });
 
       return res.status(result.statusCode).json(result);
@@ -673,7 +903,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/deposits/:depositId/reject', async (req: any, res) => {
+  app.post(['/api/deposits/:depositId/reject', '/api/deposits/reject'], async (req: any, res) => {
     try {
       const verification = await verifyAdminBearerToken(req);
       if (!verification.authorized) {
@@ -683,20 +913,12 @@ async function startServer() {
           message: 'Unauthorized admin request.'
         });
       }
-      const hasDepositPerm =
-        verification.isSuperAdmin ||
-        verification.permissions.includes('all') ||
-        verification.permissions.includes('manage_deposits') ||
-        verification.permissions.includes('deposits');
-      if (!hasDepositPerm) {
-        return res.status(403).json({
-          ok: false,
-          status: 'FORBIDDEN',
-          message: 'Insufficient permissions to reject deposits.'
-        });
-      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'deposits'
+      });
+      if (!verifiedSession) return;
 
-      const depositId = String(req.params?.depositId || '').trim();
+      const depositId = String(req.params?.depositId || req.body?.depositId || '').trim();
       const rejectionReason = String(
         req.body?.rejectionReason ?? req.body?.reason ?? ''
       ).trim();
@@ -708,6 +930,17 @@ async function startServer() {
         adminEmail: verification.email || verification.uid,
         rejectionReason,
         callerIdToken
+      });
+
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'DEPOSIT_REJECT_ATTEMPT',
+        recordId: depositId,
+        status: result.ok ? 'success' : 'failure',
+        req,
+        detail: `Deposit ${depositId} reject result: ${result.status}`,
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, callerIdToken)
       });
 
       return res.status(result.statusCode).json(result);
@@ -890,8 +1123,8 @@ async function startServer() {
   // ----------------- SERVER-AUTHORITATIVE SINGLE-TRANSACTION WITHDRAWAL STATUS UPDATE -----------------
   const activeWithdrawalLocks = new Set<string>();
 
-  app.post('/api/withdrawals/:withdrawalId/status', async (req: any, res) => {
-    const withdrawalId = String(req.params?.withdrawalId || '').trim();
+  app.post(['/api/withdrawals/:withdrawalId/status', '/api/withdrawals/status'], async (req: any, res) => {
+    const withdrawalId = String(req.params?.withdrawalId || req.body?.withdrawalId || '').trim();
     if (!withdrawalId) {
       return res.status(400).json({ ok: false, status: 'ERROR', message: 'Withdrawal ID is required.' });
     }
@@ -901,18 +1134,10 @@ async function startServer() {
       if (!verification.authorized) {
         return res.status(403).json({ ok: false, status: 'FORBIDDEN', message: 'Unauthorized admin request.' });
       }
-      const hasWdPerm =
-        verification.isSuperAdmin ||
-        verification.permissions.includes('all') ||
-        verification.permissions.includes('manage_withdrawals') ||
-        verification.permissions.includes('withdrawals');
-      if (!hasWdPerm) {
-        return res.status(403).json({
-          ok: false,
-          status: 'FORBIDDEN',
-          message: 'Insufficient permissions to process withdrawals.'
-        });
-      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'withdrawals'
+      });
+      if (!verifiedSession) return;
 
       const newStatus = String(req.body?.status || '').trim().toLowerCase() as 'processing' | 'paid' | 'rejected';
       const paymentRefOrReason = String(req.body?.paymentRefOrReason || '').trim();
@@ -1324,12 +1549,43 @@ async function startServer() {
   app.post('/api/admin/verify-session', async (req: any, res) => {
     try {
       const verification = await verifyAdminBearerToken(req);
+      const bearerToken = extractBearerToken(req);
       if (!verification.authorized) {
+        recordServerSecurityAudit({
+          adminUid: verification.uid || 'anonymous',
+          adminEmail: verification.email || '',
+          action: 'ADMIN_LOGIN_FAILED',
+          recordId: 'verify-session',
+          status: 'failure',
+          req,
+          detail: 'Unauthorized Google account attempted admin login.',
+          persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken)
+        });
         return res.status(403).json({
           authorized: false,
           message: 'Access Denied. This Google account is not in the authorized Admin allowlist or active staff directory.'
         });
       }
+
+      const { token } = extractTwoStepSessionToken(req);
+      const twoStepCheck = verifyAdminTwoStepToken(token, verification.uid);
+      const { setupRequired } = await resolveAdminTwoStepCandidates(
+        verification.uid,
+        verification.isSuperAdmin,
+        bearerToken
+      );
+
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'ADMIN_LOGIN_SUCCESS',
+        recordId: 'verify-session',
+        status: 'success',
+        req,
+        detail: `Admin identity verified (role=${verification.role}, twoStepVerified=${twoStepCheck.valid})`,
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken)
+      });
+
       return res.status(200).json({
         authorized: true,
         isSuperAdmin: verification.isSuperAdmin,
@@ -1337,12 +1593,649 @@ async function startServer() {
         email: verification.email,
         name: verification.name,
         role: verification.role,
-        permissions: verification.permissions
+        permissions: verification.permissions,
+        twoStepVerified: twoStepCheck.valid,
+        twoStepSetupRequired: setupRequired,
+        ...(twoStepCheck.valid
+          ? {
+              sessionToken: token,
+              csrfToken: twoStepCheck.session.csrf,
+              expiresAt: twoStepCheck.session.exp
+            }
+          : {})
       });
     } catch {
       return res.status(401).json({
         authorized: false,
         message: 'Invalid or expired Firebase ID token.'
+      });
+    }
+  });
+
+  // ----------------- SERVER-SIDE TWO-STEP VERIFICATION & SESSION LIFECYCLE -----------------
+  app.get('/api/admin/two-step/status', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized) {
+        return res.status(403).json({
+          ok: false,
+          verified: false,
+          message: 'Unauthorized admin request.'
+        });
+      }
+      const bearerToken = extractBearerToken(req);
+      const ip = getClientIp(req);
+      const lockout = getServerLockoutStatus(verification.uid, ip);
+      const { setupRequired } = await resolveAdminTwoStepCandidates(
+        verification.uid,
+        verification.isSuperAdmin,
+        bearerToken
+      );
+      const { token } = extractTwoStepSessionToken(req);
+      const sessionCheck = verifyAdminTwoStepToken(token, verification.uid);
+
+      return res.status(200).json({
+        ok: true,
+        verified: sessionCheck.valid,
+        setupRequired,
+        locked: lockout.locked,
+        failedAttempts: lockout.failedAttempts,
+        remainingSeconds: lockout.remainingSeconds,
+        ...(sessionCheck.valid
+          ? {
+              sessionToken: token,
+              csrfToken: sessionCheck.session.csrf,
+              expiresAt: sessionCheck.session.exp
+            }
+          : {})
+      });
+    } catch {
+      return res.status(401).json({ ok: false, verified: false, message: 'Invalid or expired Firebase ID token.' });
+    }
+  });
+
+  app.post('/api/admin/two-step/setup', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized || !verification.isSuperAdmin) {
+        return res.status(403).json({
+          ok: false,
+          message: 'Only an authorized Super Admin can initialize the Two-Step Verification secret.'
+        });
+      }
+
+      const bearerToken = extractBearerToken(req);
+      const { setupRequired } = await resolveAdminTwoStepCandidates(
+        verification.uid,
+        verification.isSuperAdmin,
+        bearerToken
+      );
+
+      if (!setupRequired) {
+        return res.status(409).json({
+          ok: false,
+          errorCode: 'ALREADY_CONFIGURED',
+          message: 'Two-Step Verification secret is already configured. Use the rotation endpoint instead.'
+        });
+      }
+
+      const rawCode = String(req.body?.code || '').trim();
+      if (rawCode.length < 6 || rawCode.length > 128) {
+        return res.status(400).json({
+          ok: false,
+          message: 'Two-Step Verification secret must be between 6 and 128 characters.'
+        });
+      }
+
+      const codeHash = hashTwoStepSecret(rawCode);
+      const nowIso = new Date().toISOString();
+      try {
+        await writeDocWithAdminOrToken(
+          'adminSecuritySecrets',
+          'global',
+          {
+            codeHash,
+            configuredByUid: verification.uid,
+            configuredByEmail: verification.email,
+            updatedAt: nowIso
+          },
+          bearerToken
+        );
+      } catch (secretErr: any) {
+        const msg = secretErr instanceof Error ? secretErr.message : String(secretErr || '');
+        if (!msg.includes('HTTP 403') && !msg.includes('PERMISSION_DENIED')) {
+          throw secretErr;
+        }
+        await Promise.all([
+          writeDocWithAdminOrToken(
+            'admins',
+            verification.uid,
+            { twoStepCodeHash: codeHash, updatedAt: nowIso },
+            bearerToken
+          ),
+          writeDocWithAdminOrToken(
+            'adminUsers',
+            verification.uid,
+            { twoStepCodeHash: codeHash, updatedAt: nowIso },
+            bearerToken
+          ).catch(() => {})
+        ]);
+      }
+      setCachedGlobalTwoStepHash(codeHash);
+
+      const ip = getClientIp(req);
+      clearLockoutState(verification.uid, ip);
+      const issued = issueAdminTwoStepSession({
+        uid: verification.uid,
+        email: verification.email,
+        role: verification.role,
+        ip
+      });
+      setTwoStepSessionCookie(req, res, issued.token);
+
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'TWO_STEP_SETUP_CLAIMED',
+        recordId: 'adminSecuritySecrets/global',
+        status: 'success',
+        req,
+        detail: 'Initial Two-Step Verification secret initialized as scrypt hash and session issued.',
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken)
+      });
+
+      return res.status(200).json({
+        ok: true,
+        verified: true,
+        sessionToken: issued.token,
+        csrfToken: issued.session.csrf,
+        expiresAt: issued.session.exp,
+        message: 'Two-Step Verification secret initialized securely.'
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to initialize Two-Step Verification secret.'
+      });
+    }
+  });
+
+  app.post('/api/admin/two-step/verify', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized) {
+        return res.status(403).json({
+          ok: false,
+          verified: false,
+          message: 'Access Denied. Authorized Admin account required.'
+        });
+      }
+
+      const bearerToken = extractBearerToken(req);
+      const ip = getClientIp(req);
+      const lockout = getServerLockoutStatus(verification.uid, ip);
+      if (lockout.locked) {
+        recordServerSecurityAudit({
+          adminUid: verification.uid,
+          adminEmail: verification.email,
+          action: 'TWO_STEP_VERIFY_LOCKED',
+          recordId: verification.uid,
+          status: 'failure',
+          req,
+          detail: `Blocked during server lockout (${lockout.remainingSeconds}s remaining).`,
+          persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken)
+        });
+        return res.status(429).json({
+          ok: false,
+          verified: false,
+          locked: true,
+          failedAttempts: lockout.failedAttempts,
+          remainingSeconds: lockout.remainingSeconds,
+          message: `2-Step Verification is locked due to wrong attempts. Please wait ${lockout.remainingSeconds} seconds.`
+        });
+      }
+
+      const { candidates, setupRequired } = await resolveAdminTwoStepCandidates(
+        verification.uid,
+        verification.isSuperAdmin,
+        bearerToken
+      );
+
+      if (setupRequired) {
+        return res.status(409).json({
+          ok: false,
+          verified: false,
+          setupRequired: true,
+          message: 'Server Two-Step Verification secret is not configured yet. A Super Admin must configure it first.'
+        });
+      }
+
+      const submittedCode = String(req.body?.code || '').trim();
+      const matched = verifyTwoStepAgainstCandidates(submittedCode, candidates);
+
+      if (!matched) {
+        const nextLockout = recordFailedTwoStepAttempt(verification.uid, ip);
+        recordServerSecurityAudit({
+          adminUid: verification.uid,
+          adminEmail: verification.email,
+          action: 'TWO_STEP_VERIFY_FAILED',
+          recordId: verification.uid,
+          status: 'failure',
+          req,
+          detail: `Invalid 2-step code attempt #${nextLockout.failedAttempts} (locked=${nextLockout.locked}).`,
+          persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken)
+        });
+        return res.status(nextLockout.locked ? 429 : 401).json({
+          ok: false,
+          verified: false,
+          locked: nextLockout.locked,
+          failedAttempts: nextLockout.failedAttempts,
+          remainingSeconds: nextLockout.remainingSeconds,
+          message: nextLockout.locked
+            ? `Too many incorrect attempts (${nextLockout.failedAttempts}). Please wait ${nextLockout.remainingSeconds} seconds.`
+            : 'Invalid Code. Try Again.'
+        });
+      }
+
+      clearLockoutState(verification.uid, ip);
+      const prevExtract = extractTwoStepSessionToken(req);
+      let prevSid: string | undefined;
+      if (prevExtract.token) {
+        const prevCheck = verifyAdminTwoStepToken(prevExtract.token, verification.uid);
+        if (prevCheck.valid) prevSid = prevCheck.session.sid;
+      }
+
+      const issued = issueAdminTwoStepSession({
+        uid: verification.uid,
+        email: verification.email,
+        role: verification.role,
+        ip,
+        previousSessionId: prevSid
+      });
+      setTwoStepSessionCookie(req, res, issued.token);
+
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'TWO_STEP_VERIFY_SUCCESS',
+        recordId: issued.session.sid,
+        status: 'success',
+        req,
+        detail: `Server-side 2-step verification succeeded; short-lived signed session issued.`,
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken)
+      });
+
+      return res.status(200).json({
+        ok: true,
+        verified: true,
+        failedAttempts: 0,
+        remainingSeconds: 0,
+        sessionToken: issued.token,
+        csrfToken: issued.session.csrf,
+        expiresAt: issued.session.exp
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        verified: false,
+        message: err instanceof Error ? err.message : 'Unable to verify 2-Step code.'
+      });
+    }
+  });
+
+  app.post('/api/admin/two-step/rotate', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized || !verification.isSuperAdmin) {
+        return res.status(403).json({
+          ok: false,
+          message: 'Only authorized Super Admins can rotate the Two-Step Verification secret.'
+        });
+      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'staff'
+      });
+      if (!verifiedSession) return;
+
+      const currentCode = String(req.body?.currentCode || '').trim();
+      const newCode = String(req.body?.newCode || '').trim();
+      if (newCode.length < 6 || newCode.length > 128) {
+        return res.status(400).json({
+          ok: false,
+          message: 'New Two-Step Verification secret must be between 6 and 128 characters.'
+        });
+      }
+
+      const bearerToken = extractBearerToken(req);
+      const { candidates } = await resolveAdminTwoStepCandidates(
+        verification.uid,
+        verification.isSuperAdmin,
+        bearerToken
+      );
+      if (!verifyTwoStepAgainstCandidates(currentCode, candidates)) {
+        return res.status(401).json({
+          ok: false,
+          message: 'Current Two-Step Verification code is invalid.'
+        });
+      }
+
+      const newHash = hashTwoStepSecret(newCode);
+      const nowIso = new Date().toISOString();
+      try {
+        await writeDocWithAdminOrToken(
+          'adminSecuritySecrets',
+          'global',
+          {
+            codeHash: newHash,
+            rotatedByUid: verification.uid,
+            rotatedByEmail: verification.email,
+            updatedAt: nowIso
+          },
+          bearerToken
+        );
+      } catch (secretErr: any) {
+        const msg = secretErr instanceof Error ? secretErr.message : String(secretErr || '');
+        if (!msg.includes('HTTP 403') && !msg.includes('PERMISSION_DENIED')) {
+          throw secretErr;
+        }
+        await Promise.all([
+          writeDocWithAdminOrToken(
+            'admins',
+            verification.uid,
+            { twoStepCodeHash: newHash, updatedAt: nowIso },
+            bearerToken
+          ),
+          writeDocWithAdminOrToken(
+            'adminUsers',
+            verification.uid,
+            { twoStepCodeHash: newHash, updatedAt: nowIso },
+            bearerToken
+          ).catch(() => {})
+        ]);
+      }
+      setCachedGlobalTwoStepHash(newHash);
+
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'TWO_STEP_SECRET_ROTATED',
+        recordId: 'adminSecuritySecrets/global',
+        status: 'success',
+        req,
+        detail: 'Global Two-Step Verification secret rotated by Super Admin.',
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken)
+      });
+
+      return res.status(200).json({
+        ok: true,
+        message: 'Two-Step Verification secret rotated securely.'
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to rotate Two-Step Verification secret.'
+      });
+    }
+  });
+
+  app.post('/api/admin/two-step/logout', async (req: any, res) => {
+    try {
+      const bearerToken = extractBearerToken(req);
+      const { token } = extractTwoStepSessionToken(req);
+      let revokedUid = 'anonymous';
+      let revokedEmail = '';
+
+      if (bearerToken) {
+        const verification = await verifyAdminBearerToken(req).catch(() => null);
+        if (verification?.uid) {
+          revokedUid = verification.uid;
+          revokedEmail = verification.email || '';
+          const check = verifyAdminTwoStepToken(token, verification.uid);
+          if (check.valid) {
+            revokeAdminTwoStepSessionById(check.session.sid);
+          }
+        }
+      }
+      // Best-effort revoke by parsing sid from token even if Firebase ID token expired
+      if (token && token.includes('.')) {
+        try {
+          const parsed = JSON.parse(Buffer.from(token.split('.')[0], 'base64url').toString('utf8'));
+          if (parsed?.sid) {
+            revokeAdminTwoStepSessionById(String(parsed.sid));
+          }
+        } catch {
+          // ignore malformed token during logout
+        }
+      }
+
+      clearTwoStepSessionCookie(req, res);
+
+      recordServerSecurityAudit({
+        adminUid: revokedUid,
+        adminEmail: revokedEmail,
+        action: 'ADMIN_SESSION_REVOKED',
+        recordId: 'two-step-logout',
+        status: 'success',
+        req,
+        detail: 'Admin Two-Step verification session revoked and cookie cleared.',
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken || undefined)
+      });
+
+      return res.status(200).json({ ok: true, message: 'Admin session revoked.' });
+    } catch {
+      clearTwoStepSessionCookie(req, res);
+      return res.status(200).json({ ok: true, message: 'Admin session cleared.' });
+    }
+  });
+
+  app.post('/api/admin/staff/:uid/two-step', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized || !verification.isSuperAdmin) {
+        return res.status(403).json({
+          ok: false,
+          message: 'Only authorized Super Admins can assign staff Two-Step Verification secrets.'
+        });
+      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'staff'
+      });
+      if (!verifiedSession) return;
+
+      const targetUid = String(req.params?.uid || '').trim();
+      const plainCode = String(req.body?.code || '').trim();
+      if (!targetUid || !/^[a-zA-Z0-9_-]{4,128}$/.test(targetUid)) {
+        return res.status(400).json({ ok: false, message: 'Valid target staff Firebase UID is required.' });
+      }
+      if (plainCode.length < 6 || plainCode.length > 128) {
+        return res.status(400).json({
+          ok: false,
+          message: 'Staff 2-Step Verification code must be between 6 and 128 characters.'
+        });
+      }
+
+      const bearerToken = extractBearerToken(req);
+      const codeHash = hashTwoStepSecret(plainCode);
+      const nowIso = new Date().toISOString();
+      try {
+        await writeDocWithAdminOrToken(
+          'adminSecuritySecrets',
+          targetUid,
+          {
+            codeHash,
+            targetUid,
+            updatedByUid: verification.uid,
+            updatedByEmail: verification.email,
+            updatedAt: nowIso
+          },
+          bearerToken
+        );
+      } catch (secretErr: any) {
+        const msg = secretErr instanceof Error ? secretErr.message : String(secretErr || '');
+        if (!msg.includes('HTTP 403') && !msg.includes('PERMISSION_DENIED')) {
+          throw secretErr;
+        }
+        await Promise.all([
+          writeDocWithAdminOrToken(
+            'admins',
+            targetUid,
+            { twoStepCodeHash: codeHash, updatedAt: nowIso },
+            bearerToken
+          ),
+          writeDocWithAdminOrToken(
+            'adminUsers',
+            targetUid,
+            { twoStepCodeHash: codeHash, updatedAt: nowIso },
+            bearerToken
+          ).catch(() => {})
+        ]);
+      }
+      setCachedStaffTwoStepHash(targetUid, codeHash);
+
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'ADMIN_PERMISSION_UPDATED',
+        recordId: targetUid,
+        status: 'success',
+        req,
+        detail: `Updated hashed 2-Step Verification secret for staff UID ${targetUid}.`,
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken)
+      });
+
+      return res.status(200).json({
+        ok: true,
+        targetUid,
+        message: 'Staff 2-Step Verification secret hashed and saved securely on server.'
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to save staff 2-Step Verification secret.'
+      });
+    }
+  });
+
+  app.get('/api/admin/security/audit-logs', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized || !verification.isSuperAdmin) {
+        return res.status(403).json({
+          ok: false,
+          message: 'Only authorized Super Admins can inspect security audit logs.'
+        });
+      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'staff'
+      });
+      if (!verifiedSession) return;
+
+      const limit = parseInt(String(req.query?.limit || '100'), 10);
+      return res.status(200).json({
+        ok: true,
+        events: getRecentServerSecurityAudits(Number.isFinite(limit) ? limit : 100)
+      });
+    } catch {
+      return res.status(401).json({ ok: false, message: 'Unauthorized request.' });
+    }
+  });
+
+  // Server-authoritative wallet balance adjustment (requires verified 2SV session + wallet scope)
+  app.post('/api/admin/wallet/adjust', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized) {
+        return res.status(403).json({ ok: false, message: 'Unauthorized admin request.' });
+      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'wallet'
+      });
+      if (!verifiedSession) return;
+
+      const targetUid = String(req.body?.userId || '').trim();
+      const bucket = String(req.body?.bucket || 'mainBalance').trim();
+      const delta = Number(req.body?.amount);
+      const reason = String(req.body?.reason || '').trim().slice(0, 300);
+
+      if (!targetUid || !/^[a-zA-Z0-9_-]{4,128}$/.test(targetUid)) {
+        return res.status(400).json({ ok: false, message: 'Valid target userId is required.' });
+      }
+      if (!['mainBalance', 'winningBalance', 'bonusBalance'].includes(bucket)) {
+        return res.status(400).json({ ok: false, message: 'Invalid wallet balance bucket.' });
+      }
+      if (!Number.isFinite(delta) || delta === 0 || Math.abs(delta) > 500000) {
+        return res.status(400).json({ ok: false, message: 'Adjustment amount must be a non-zero number within safe limits.' });
+      }
+      if (!reason) {
+        return res.status(400).json({ ok: false, message: 'Audit reason is required for wallet adjustments.' });
+      }
+
+      const bearerToken = extractBearerToken(req);
+      const walletDoc = (await readDocWithAdminOrToken('wallets', targetUid, bearerToken)) || {
+        userId: targetUid,
+        mainBalance: 0,
+        winningBalance: 0,
+        bonusBalance: 0
+      };
+      const prevVal = Number(walletDoc[bucket] || 0);
+      const nextVal = Math.round((prevVal + delta) * 100) / 100;
+      if (nextVal < 0) {
+        return res.status(400).json({ ok: false, message: `Insufficient ${bucket} for debit adjustment.` });
+      }
+
+      const nowIso = new Date().toISOString();
+      await writeDocWithAdminOrToken(
+        'wallets',
+        targetUid,
+        {
+          [bucket]: nextVal,
+          updatedAt: nowIso
+        },
+        bearerToken
+      );
+
+      const txId = `adm_adj_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      await writeDocWithAdminOrToken(
+        'transactions',
+        txId,
+        {
+          id: txId,
+          userId: targetUid,
+          type: delta > 0 ? 'credit' : 'debit',
+          amount: Math.abs(delta),
+          walletBucket: bucket,
+          status: 'completed',
+          description: reason,
+          adminUid: verification.uid,
+          adminEmail: verification.email,
+          createdAt: nowIso
+        },
+        bearerToken
+      );
+
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'WALLET_ADJUSTED_SERVER',
+        recordId: targetUid,
+        status: 'success',
+        req,
+        detail: `Adjusted ${bucket} by ${delta} (prev=${prevVal}, next=${nextVal}). Reason: ${reason}`,
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken)
+      });
+
+      return res.status(200).json({
+        ok: true,
+        userId: targetUid,
+        bucket,
+        previousBalance: prevVal,
+        newBalance: nextVal,
+        transactionId: txId
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to adjust wallet balance.'
       });
     }
   });
@@ -1357,6 +2250,8 @@ async function startServer() {
           message: 'Unauthorized admin request.'
         });
       }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification);
+      if (!verifiedSession) return;
 
       const toIso = (raw: any): string => {
         if (!raw) return '';
@@ -1518,13 +2413,16 @@ async function startServer() {
     }
   });
 
-  // ----------------- AUTHORITATIVE PAYMENT GATEWAY CONTROL (MANUAL UPI ONLY) -----------------
+  // ----------------- AUTHORITATIVE PAYMENT GATEWAY CONTROL -----------------
   app.get('/api/payments/gateway/state', async (req: any, res) => {
     try {
       const verification = await verifyAdminBearerToken(req);
       if (!verification.authorized) {
         return res.status(403).json({ status: 'FORBIDDEN', message: 'Unauthorized admin request' });
       }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification);
+      if (!verifiedSession) return;
+
       const callerIdToken = extractBearerToken(req);
       const state = await getPaymentGatewayStateServer(callerIdToken);
       return res.status(200).json({
@@ -1545,17 +2443,10 @@ async function startServer() {
       if (!verification.authorized) {
         return res.status(403).json({ status: 'FORBIDDEN', message: 'Unauthorized admin request' });
       }
-      const isAuthorizedSuperAdmin =
-        verification.isSuperAdmin || verification.permissions.includes('all');
-      if (!isAuthorizedSuperAdmin) {
-        return res.status(403).json({
-          status: 'FORBIDDEN',
-          errorCode: 'SUPER_ADMIN_REQUIRED',
-          httpStatus: 403,
-          message: 'Only authorized Super Admins can switch the active payment gateway.',
-          detail: 'Caller is authenticated but does not hold Super Admin privileges.'
-        });
-      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'gateway'
+      });
+      if (!verifiedSession) return;
 
       const targetGateway = parseActivePaymentGateway(req.body?.activePaymentGateway);
       if (!targetGateway) {
@@ -1563,7 +2454,7 @@ async function startServer() {
           status: 'ERROR',
           errorCode: 'INVALID_GATEWAY',
           httpStatus: 400,
-          message: 'activePaymentGateway must be "manual_upi", "lumoupi", or "none".',
+          message: 'activePaymentGateway must be "manual_upi", "lumoupi", "payu", "razorpay", "cashfree", or "none".',
           detail: 'Received unsupported activePaymentGateway value.'
         });
       }
@@ -1574,6 +2465,17 @@ async function startServer() {
         verification.email || verification.uid,
         callerIdToken
       );
+
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'PAYMENT_GATEWAY_SWITCHED',
+        recordId: targetGateway,
+        status: 'success',
+        req,
+        detail: `Active payment gateway switched to ${targetGateway}.`,
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, callerIdToken)
+      });
 
       return res.status(200).json({
         status: 'SUCCESS',
@@ -1608,17 +2510,10 @@ async function startServer() {
           detail: 'Bearer ID token missing, invalid, or not mapped to an active admin account.'
         });
       }
-      const isAuthorizedSuperAdmin =
-        verification.isSuperAdmin || verification.permissions.includes('all');
-      if (!isAuthorizedSuperAdmin) {
-        return res.status(403).json({
-          status: 'FORBIDDEN',
-          errorCode: 'SUPER_ADMIN_REQUIRED',
-          httpStatus: 403,
-          message: 'Only authorized Super Admins can modify Manual UPI payment settings.',
-          detail: `Account (${verification.email || verification.uid}) lacks Super Admin role.`
-        });
-      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'gateway'
+      });
+      if (!verifiedSession) return;
 
       const {
         upiId,
@@ -1714,18 +2609,10 @@ async function startServer() {
           message: 'Unauthorized admin request.'
         });
       }
-      const hasGatewayPerm =
-        verification.isSuperAdmin ||
-        verification.permissions.includes('all') ||
-        verification.permissions.includes('manage_manual_upi') ||
-        verification.permissions.includes('manage_deposits') ||
-        verification.permissions.includes('deposits');
-      if (!hasGatewayPerm) {
-        return res.status(403).json({
-          status: 'FORBIDDEN',
-          message: 'Insufficient permissions to view Lumoupi gateway configuration.'
-        });
-      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'deposits'
+      });
+      if (!verifiedSession) return;
 
       const callerIdToken = extractBearerToken(req);
       const config = await getLumoupiAdminConfigServer(callerIdToken);
@@ -1751,14 +2638,10 @@ async function startServer() {
           message: 'Authentication required. Please sign in again as Super Admin.'
         });
       }
-      const isAuthorizedSuperAdmin =
-        verification.isSuperAdmin || verification.permissions.includes('all');
-      if (!isAuthorizedSuperAdmin) {
-        return res.status(403).json({
-          status: 'FORBIDDEN',
-          message: 'Only authorized Super Admins can modify Lumoupi UPI gateway credentials.'
-        });
-      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'gateway'
+      });
+      if (!verifiedSession) return;
 
       const {
         merchantId,
@@ -1769,6 +2652,14 @@ async function startServer() {
         maxDeposit,
         enabled
       } = req.body || {};
+
+      if (redirectUrl && !isSafeHttpUrl(String(redirectUrl))) {
+        return res.status(400).json({
+          status: 'ERROR',
+          errorCode: 'INVALID_REDIRECT_URL',
+          message: 'Redirect URL must be a valid HTTPS URL.'
+        });
+      }
 
       const callerIdToken = extractBearerToken(req);
       const saved = await saveLumoupiAdminConfigServer(
@@ -1784,6 +2675,17 @@ async function startServer() {
         verification.email || verification.uid,
         callerIdToken
       );
+
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'LUMOUPI_CONFIG_UPDATED',
+        recordId: 'lumoupi_config',
+        status: 'success',
+        req,
+        detail: `Lumoupi configuration updated (enabled=${saved.enabled}).`,
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, callerIdToken)
+      });
 
       return res.status(200).json({
         status: 'SUCCESS',
@@ -1814,14 +2716,10 @@ async function startServer() {
           message: 'Authentication required.'
         });
       }
-      const isAuthorizedSuperAdmin =
-        verification.isSuperAdmin || verification.permissions.includes('all');
-      if (!isAuthorizedSuperAdmin) {
-        return res.status(403).json({
-          status: 'FORBIDDEN',
-          message: 'Only authorized Super Admins can test Lumoupi API credentials.'
-        });
-      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'gateway'
+      });
+      if (!verifiedSession) return;
 
       const callerIdToken = extractBearerToken(req);
       const result = await testLumoupiConnectionServer(
@@ -1882,6 +2780,15 @@ async function startServer() {
       });
     }
 
+    const cleanRedirectUrl = req.body?.redirectUrl ? String(req.body.redirectUrl).trim() : undefined;
+    if (cleanRedirectUrl && !isSafeHttpUrl(cleanRedirectUrl)) {
+      return res.status(400).json({
+        ok: false,
+        status: 'ERROR',
+        message: 'Invalid redirectUrl. Only HTTPS URLs are allowed.'
+      });
+    }
+
     try {
       const result = await createLumoupiPaymentOrderServer({
         userId: requestedUid,
@@ -1889,7 +2796,7 @@ async function startServer() {
         userName: String(req.body?.userName || decodedName).trim(),
         customerMobile: String(req.body?.customerMobile || req.body?.phone || '').trim(),
         amount: Number(req.body?.amount),
-        redirectUrl: req.body?.redirectUrl ? String(req.body.redirectUrl).trim() : undefined,
+        redirectUrl: cleanRedirectUrl,
         callerIdToken: isAuthorizedAdmin ? callerIdToken : undefined,
         isAdminCaller: isAuthorizedAdmin
       });
@@ -1915,19 +2822,10 @@ async function startServer() {
     try {
       const adminCheck = await verifyAdminBearerToken(req);
       if (adminCheck.authorized) {
-        const hasPerm =
-          adminCheck.isSuperAdmin ||
-          adminCheck.permissions.includes('all') ||
-          adminCheck.permissions.includes('manage_deposits') ||
-          adminCheck.permissions.includes('manage_manual_upi') ||
-          adminCheck.permissions.includes('deposits');
-        if (!hasPerm) {
-          return res.status(403).json({
-            ok: false,
-            status: 'FORBIDDEN',
-            message: 'Insufficient permissions to verify Lumoupi payments.'
-          });
-        }
+        const verifiedSession = requireVerifiedTwoStepSession(req, res, adminCheck, {
+          financialScope: 'deposits'
+        });
+        if (!verifiedSession) return;
         isAuthorizedAdmin = true;
         actor = adminCheck.email || adminCheck.uid;
       } else {
@@ -1983,6 +2881,805 @@ async function startServer() {
         ok: false,
         status: 'ERROR',
         message: err instanceof Error ? err.message : 'Webhook processing failed.'
+      });
+    }
+  });
+
+  // Helper to verify User or Admin Firebase ID token for order creation / payment verification
+  async function authenticateGatewayCaller(req: any, res: any, options?: { allowUserSelf?: boolean }) {
+    const callerIdToken = extractBearerToken(req);
+    if (!callerIdToken) {
+      res.status(401).json({ ok: false, status: 'UNAUTHORIZED', message: 'Firebase ID token is required.' });
+      return null;
+    }
+    try {
+      const adminCheck = await verifyAdminBearerToken(req).catch(() => ({ authorized: false } as any));
+      if (adminCheck.authorized) {
+        const verifiedSession = requireVerifiedTwoStepSession(req, res, adminCheck, {
+          financialScope: 'deposits'
+        });
+        if (!verifiedSession) return null;
+        return {
+          uid: String(adminCheck.uid || ''),
+          email: String(adminCheck.email || ''),
+          name: '',
+          isAuthorizedAdmin: true,
+          callerIdToken
+        };
+      }
+
+      const decoded = await adminAuth.verifyIdToken(callerIdToken);
+      if (decoded.firebase?.sign_in_provider === 'anonymous') {
+        res.status(403).json({
+          ok: false,
+          status: 'FORBIDDEN',
+          message: 'Anonymous accounts cannot perform payment actions.'
+        });
+        return null;
+      }
+
+      if (options?.allowUserSelf === false) {
+        res.status(403).json({ ok: false, status: 'FORBIDDEN', message: 'Admin authorization required.' });
+        return null;
+      }
+
+      return {
+        uid: decoded.uid,
+        email: String(decoded.email || ''),
+        name: String(decoded.name || ''),
+        isAuthorizedAdmin: false,
+        callerIdToken
+      };
+    } catch {
+      res.status(401).json({ ok: false, status: 'UNAUTHORIZED', message: 'Invalid or expired Firebase ID token.' });
+      return null;
+    }
+  }
+
+  // ----------------- PAYU PAYMENT GATEWAY (https://docs.payu.in/) -----------------
+  app.get('/api/payments/payu/config', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized) {
+        return res.status(401).json({ status: 'UNAUTHORIZED', message: 'Unauthorized admin request.' });
+      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'deposits'
+      });
+      if (!verifiedSession) return;
+
+      const callerIdToken = extractBearerToken(req);
+      const config = await getPayuAdminConfigServer(callerIdToken);
+      return res.status(200).json({ status: 'SUCCESS', provider: 'PAYU', ...config });
+    } catch (err) {
+      return res.status(500).json({
+        status: 'ERROR',
+        message: err instanceof Error ? err.message : 'Unable to load PayU configuration.'
+      });
+    }
+  });
+
+  app.post('/api/payments/payu/config', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized) {
+        return res.status(401).json({ status: 'UNAUTHORIZED', message: 'Authentication required.' });
+      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'gateway'
+      });
+      if (!verifiedSession) return;
+
+      const { environment, merchantKey, merchantId, salt, secretKey, redirectUrl, minDeposit, maxDeposit, enabled } =
+        req.body || {};
+
+      if (redirectUrl && !isSafeHttpUrl(String(redirectUrl))) {
+        return res.status(400).json({
+          status: 'ERROR',
+          errorCode: 'INVALID_REDIRECT_URL',
+          message: 'Redirect URL must be a valid HTTPS URL.'
+        });
+      }
+
+      const callerIdToken = extractBearerToken(req);
+      const saved = await savePayuAdminConfigServer(
+        {
+          environment,
+          merchantKey,
+          merchantId,
+          salt: salt ?? secretKey,
+          redirectUrl,
+          minDeposit,
+          maxDeposit,
+          enabled: typeof enabled === 'boolean' ? enabled : undefined
+        },
+        verification.email || verification.uid,
+        callerIdToken
+      );
+
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'PAYU_CONFIG_UPDATED',
+        recordId: 'payu_config',
+        status: 'success',
+        req,
+        detail: `PayU config updated (env=${saved.environment}, enabled=${saved.enabled}).`,
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, callerIdToken)
+      });
+
+      return res.status(200).json({ status: 'SUCCESS', provider: 'PAYU', ...saved });
+    } catch (err) {
+      const errObj = err as any;
+      const statusCode =
+        typeof errObj?.httpStatus === 'number' && errObj.httpStatus >= 400 && errObj.httpStatus < 600
+          ? errObj.httpStatus
+          : 500;
+      return res.status(statusCode).json({
+        status: 'ERROR',
+        errorCode: errObj?.errorCode || 'PAYU_SAVE_ERROR',
+        message: err instanceof Error ? err.message : 'Failed to save PayU configuration.'
+      });
+    }
+  });
+
+  app.post('/api/payments/payu/test', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized) {
+        return res.status(401).json({ status: 'UNAUTHORIZED', message: 'Authentication required.' });
+      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'gateway'
+      });
+      if (!verifiedSession) return;
+
+      const callerIdToken = extractBearerToken(req);
+      const result = await testPayuConnectionServer(
+        {
+          environment: req.body?.environment,
+          merchantKey: req.body?.merchantKey,
+          salt: req.body?.salt ?? req.body?.secretKey
+        },
+        verification.email || verification.uid,
+        callerIdToken
+      );
+      return res.status(200).json({ status: result.connected ? 'SUCCESS' : 'ERROR', ...result });
+    } catch (err) {
+      return res.status(500).json({
+        status: 'ERROR',
+        connected: false,
+        connectionStatus: 'error',
+        message: err instanceof Error ? err.message : 'PayU connection test failed.'
+      });
+    }
+  });
+
+  app.post('/api/payments/payu/create-order', async (req: any, res) => {
+    const caller = await authenticateGatewayCaller(req, res);
+    if (!caller) return;
+
+    const requestedUid = String(req.body?.userId || caller.uid).trim();
+    if (!caller.isAuthorizedAdmin && requestedUid !== caller.uid) {
+      return res.status(403).json({ status: 'FORBIDDEN', message: 'Cannot create an order for another user.' });
+    }
+    try {
+      const result = await createPayuOrderServer({
+        userId: requestedUid,
+        userEmail: String(req.body?.userEmail || caller.email).trim(),
+        userName: String(req.body?.userName || caller.name).trim(),
+        customerMobile: String(req.body?.customerMobile || req.body?.phone || '').trim(),
+        amount: Number(req.body?.amount),
+        redirectUrl: req.body?.redirectUrl,
+        surl: req.body?.surl,
+        furl: req.body?.furl,
+        callerIdToken: caller.isAuthorizedAdmin ? caller.callerIdToken : undefined
+      });
+      return res.status(result.statusCode).json(result);
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        status: 'ERROR',
+        message: err instanceof Error ? err.message : 'Unable to create PayU payment order.'
+      });
+    }
+  });
+
+  app.post('/api/payments/payu/verify', async (req: any, res) => {
+    const caller = await authenticateGatewayCaller(req, res);
+    if (!caller) return;
+
+    const orderId = String(req.body?.orderId || req.body?.txnid || '').trim();
+    if (!orderId) {
+      return res.status(400).json({ ok: false, status: 'ERROR', message: 'orderId / txnid is required.' });
+    }
+    try {
+      const result = await verifyPayuPaymentServer({
+        orderId,
+        verifiedBy: caller.email || caller.uid,
+        verificationSource: 'payu_verify_api',
+        callbackPayload: req.body?.callbackPayload,
+        callerIdToken: caller.isAuthorizedAdmin ? caller.callerIdToken : undefined
+      });
+      return res.status(result.statusCode).json(result);
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        status: 'ERROR',
+        message: err instanceof Error ? err.message : 'Unable to verify PayU payment.'
+      });
+    }
+  });
+
+  app.post('/api/payments/payu/callback', async (req: any, res) => {
+    try {
+      const result = await handlePayuCallbackOrWebhookServer({
+        body: req.body || {},
+        source: 'payu_callback'
+      });
+      return res.status(result.statusCode).json(result);
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        status: 'ERROR',
+        message: err instanceof Error ? err.message : 'PayU callback verification failed.'
+      });
+    }
+  });
+
+  app.post('/api/webhooks/payu', async (req: any, res) => {
+    try {
+      const result = await handlePayuCallbackOrWebhookServer({
+        body: req.body || {},
+        source: 'payu_webhook'
+      });
+      return res.status(result.statusCode).json(result);
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        status: 'ERROR',
+        message: err instanceof Error ? err.message : 'PayU webhook failed.'
+      });
+    }
+  });
+
+  // ----------------- RAZORPAY PAYMENT GATEWAY (https://razorpay.com/docs/api/) -----------------
+  app.get('/api/payments/razorpay/config', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized) {
+        return res.status(401).json({ status: 'UNAUTHORIZED', message: 'Unauthorized admin request.' });
+      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'deposits'
+      });
+      if (!verifiedSession) return;
+
+      const callerIdToken = extractBearerToken(req);
+      const config = await getRazorpayAdminConfigServer(callerIdToken);
+      return res.status(200).json({ status: 'SUCCESS', provider: 'RAZORPAY', ...config });
+    } catch (err) {
+      return res.status(500).json({
+        status: 'ERROR',
+        message: err instanceof Error ? err.message : 'Unable to load Razorpay configuration.'
+      });
+    }
+  });
+
+  app.post('/api/payments/razorpay/config', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized) {
+        return res.status(401).json({ status: 'UNAUTHORIZED', message: 'Authentication required.' });
+      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'gateway'
+      });
+      if (!verifiedSession) return;
+
+      const { environment, keyId, keySecret, secretKey, webhookSecret, redirectUrl, minDeposit, maxDeposit, enabled } =
+        req.body || {};
+
+      if (redirectUrl && !isSafeHttpUrl(String(redirectUrl))) {
+        return res.status(400).json({
+          status: 'ERROR',
+          errorCode: 'INVALID_REDIRECT_URL',
+          message: 'Redirect URL must be a valid HTTPS URL.'
+        });
+      }
+
+      const callerIdToken = extractBearerToken(req);
+      const saved = await saveRazorpayAdminConfigServer(
+        {
+          environment,
+          keyId,
+          keySecret: keySecret ?? secretKey,
+          webhookSecret,
+          redirectUrl,
+          minDeposit,
+          maxDeposit,
+          enabled: typeof enabled === 'boolean' ? enabled : undefined
+        },
+        verification.email || verification.uid,
+        callerIdToken
+      );
+
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'RAZORPAY_CONFIG_UPDATED',
+        recordId: 'razorpay_config',
+        status: 'success',
+        req,
+        detail: `Razorpay config updated (env=${saved.environment}, enabled=${saved.enabled}).`,
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, callerIdToken)
+      });
+
+      return res.status(200).json({ status: 'SUCCESS', provider: 'RAZORPAY', ...saved });
+    } catch (err) {
+      const errObj = err as any;
+      const statusCode =
+        typeof errObj?.httpStatus === 'number' && errObj.httpStatus >= 400 && errObj.httpStatus < 600
+          ? errObj.httpStatus
+          : 500;
+      return res.status(statusCode).json({
+        status: 'ERROR',
+        errorCode: errObj?.errorCode || 'RAZORPAY_SAVE_ERROR',
+        message: err instanceof Error ? err.message : 'Failed to save Razorpay configuration.'
+      });
+    }
+  });
+
+  app.post('/api/payments/razorpay/test', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized) {
+        return res.status(401).json({ status: 'UNAUTHORIZED', message: 'Authentication required.' });
+      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'gateway'
+      });
+      if (!verifiedSession) return;
+
+      const callerIdToken = extractBearerToken(req);
+      const result = await testRazorpayConnectionServer(
+        {
+          keyId: req.body?.keyId,
+          keySecret: req.body?.keySecret ?? req.body?.secretKey
+        },
+        verification.email || verification.uid,
+        callerIdToken
+      );
+      return res.status(200).json({ status: result.connected ? 'SUCCESS' : 'ERROR', ...result });
+    } catch (err) {
+      return res.status(500).json({
+        status: 'ERROR',
+        connected: false,
+        connectionStatus: 'error',
+        message: err instanceof Error ? err.message : 'Razorpay connection test failed.'
+      });
+    }
+  });
+
+  app.post('/api/payments/razorpay/create-order', async (req: any, res) => {
+    const caller = await authenticateGatewayCaller(req, res);
+    if (!caller) return;
+
+    const requestedUid = String(req.body?.userId || caller.uid).trim();
+    if (!caller.isAuthorizedAdmin && requestedUid !== caller.uid) {
+      return res.status(403).json({ status: 'FORBIDDEN', message: 'Cannot create an order for another user.' });
+    }
+    try {
+      const result = await createRazorpayOrderServer({
+        userId: requestedUid,
+        userEmail: String(req.body?.userEmail || caller.email).trim(),
+        userName: String(req.body?.userName || caller.name).trim(),
+        customerMobile: String(req.body?.customerMobile || req.body?.phone || '').trim(),
+        amount: Number(req.body?.amount),
+        redirectUrl: req.body?.redirectUrl,
+        callerIdToken: caller.isAuthorizedAdmin ? caller.callerIdToken : undefined
+      });
+      return res.status(result.statusCode).json(result);
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        status: 'ERROR',
+        message: err instanceof Error ? err.message : 'Unable to create Razorpay payment order.'
+      });
+    }
+  });
+
+  app.post('/api/payments/razorpay/verify', async (req: any, res) => {
+    const caller = await authenticateGatewayCaller(req, res);
+    if (!caller) return;
+
+    const orderId = String(req.body?.orderId || '').trim();
+    if (!orderId) {
+      return res.status(400).json({ ok: false, status: 'ERROR', message: 'orderId is required.' });
+    }
+    try {
+      const result = await verifyRazorpayPaymentServer({
+        orderId,
+        razorpayOrderId: req.body?.razorpayOrderId || req.body?.razorpay_order_id,
+        razorpayPaymentId: req.body?.razorpayPaymentId || req.body?.razorpay_payment_id,
+        razorpaySignature: req.body?.razorpaySignature || req.body?.razorpay_signature,
+        verifiedBy: caller.email || caller.uid,
+        verificationSource: 'razorpay_api_verify',
+        callerIdToken: caller.isAuthorizedAdmin ? caller.callerIdToken : undefined
+      });
+      return res.status(result.statusCode).json(result);
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        status: 'ERROR',
+        message: err instanceof Error ? err.message : 'Unable to verify Razorpay payment.'
+      });
+    }
+  });
+
+  app.post('/api/webhooks/razorpay', async (req: any, res) => {
+    try {
+      const rawBody: Buffer | string = req.rawBody || JSON.stringify(req.body || {});
+      const signatureHeader = String(
+        req.headers['x-razorpay-signature'] || req.headers['X-Razorpay-Signature'] || ''
+      ).trim();
+
+      const result = await handleRazorpayWebhookServer({
+        rawBody,
+        signatureHeader,
+        body: req.body || {}
+      });
+      return res.status(result.statusCode).json(result);
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        status: 'ERROR',
+        message: err instanceof Error ? err.message : 'Razorpay webhook failed.'
+      });
+    }
+  });
+
+  // ----------------- CASHFREE PAYMENT GATEWAY (https://www.cashfree.com/docs/) -----------------
+  app.get('/api/payments/cashfree/config', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized) {
+        return res.status(401).json({ status: 'UNAUTHORIZED', message: 'Unauthorized admin request.' });
+      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'deposits'
+      });
+      if (!verifiedSession) return;
+
+      const callerIdToken = extractBearerToken(req);
+      const config = await getCashfreeAdminConfigServer(callerIdToken);
+      return res.status(200).json({ status: 'SUCCESS', provider: 'CASHFREE', ...config });
+    } catch (err) {
+      return res.status(500).json({
+        status: 'ERROR',
+        message: err instanceof Error ? err.message : 'Unable to load Cashfree configuration.'
+      });
+    }
+  });
+
+  app.post('/api/payments/cashfree/config', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized) {
+        return res.status(401).json({ status: 'UNAUTHORIZED', message: 'Authentication required.' });
+      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'gateway'
+      });
+      if (!verifiedSession) return;
+
+      const { environment, appId, secretKey, webhookSecret, redirectUrl, minDeposit, maxDeposit, enabled } =
+        req.body || {};
+
+      if (redirectUrl && !isSafeHttpUrl(String(redirectUrl))) {
+        return res.status(400).json({
+          status: 'ERROR',
+          errorCode: 'INVALID_REDIRECT_URL',
+          message: 'Redirect URL must be a valid HTTPS URL.'
+        });
+      }
+
+      const callerIdToken = extractBearerToken(req);
+      const saved = await saveCashfreeAdminConfigServer(
+        {
+          environment,
+          appId,
+          secretKey,
+          webhookSecret,
+          redirectUrl,
+          minDeposit,
+          maxDeposit,
+          enabled: typeof enabled === 'boolean' ? enabled : undefined
+        },
+        verification.email || verification.uid,
+        callerIdToken
+      );
+
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'CASHFREE_CONFIG_UPDATED',
+        recordId: 'cashfree_config',
+        status: 'success',
+        req,
+        detail: `Cashfree config updated (env=${saved.environment}, enabled=${saved.enabled}).`,
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, callerIdToken)
+      });
+
+      return res.status(200).json({ status: 'SUCCESS', provider: 'CASHFREE', ...saved });
+    } catch (err) {
+      const errObj = err as any;
+      const statusCode =
+        typeof errObj?.httpStatus === 'number' && errObj.httpStatus >= 400 && errObj.httpStatus < 600
+          ? errObj.httpStatus
+          : 500;
+      return res.status(statusCode).json({
+        status: 'ERROR',
+        errorCode: errObj?.errorCode || 'CASHFREE_SAVE_ERROR',
+        message: err instanceof Error ? err.message : 'Failed to save Cashfree configuration.'
+      });
+    }
+  });
+
+  app.post('/api/payments/cashfree/test', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized) {
+        return res.status(401).json({ status: 'UNAUTHORIZED', message: 'Authentication required.' });
+      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'gateway'
+      });
+      if (!verifiedSession) return;
+
+      const callerIdToken = extractBearerToken(req);
+      const result = await testCashfreeConnectionServer(
+        {
+          environment: req.body?.environment,
+          appId: req.body?.appId,
+          secretKey: req.body?.secretKey
+        },
+        verification.email || verification.uid,
+        callerIdToken
+      );
+      return res.status(200).json({ status: result.connected ? 'SUCCESS' : 'ERROR', ...result });
+    } catch (err) {
+      return res.status(500).json({
+        status: 'ERROR',
+        connected: false,
+        connectionStatus: 'error',
+        message: err instanceof Error ? err.message : 'Cashfree connection test failed.'
+      });
+    }
+  });
+
+  app.post('/api/payments/cashfree/create-order', async (req: any, res) => {
+    const caller = await authenticateGatewayCaller(req, res);
+    if (!caller) return;
+
+    const requestedUid = String(req.body?.userId || caller.uid).trim();
+    if (!caller.isAuthorizedAdmin && requestedUid !== caller.uid) {
+      return res.status(403).json({ status: 'FORBIDDEN', message: 'Cannot create an order for another user.' });
+    }
+    try {
+      const result = await createCashfreeOrderServer({
+        userId: requestedUid,
+        userEmail: String(req.body?.userEmail || caller.email).trim(),
+        userName: String(req.body?.userName || caller.name).trim(),
+        customerMobile: String(req.body?.customerMobile || req.body?.phone || '').trim(),
+        amount: Number(req.body?.amount),
+        redirectUrl: req.body?.redirectUrl,
+        notifyUrl: req.body?.notifyUrl,
+        callerIdToken: caller.isAuthorizedAdmin ? caller.callerIdToken : undefined
+      });
+      return res.status(result.statusCode).json(result);
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        status: 'ERROR',
+        message: err instanceof Error ? err.message : 'Unable to create Cashfree payment session.'
+      });
+    }
+  });
+
+  app.post('/api/payments/cashfree/verify', async (req: any, res) => {
+    const caller = await authenticateGatewayCaller(req, res);
+    if (!caller) return;
+
+    const orderId = String(req.body?.orderId || req.body?.order_id || '').trim();
+    if (!orderId) {
+      return res.status(400).json({ ok: false, status: 'ERROR', message: 'orderId is required.' });
+    }
+    try {
+      const result = await verifyCashfreePaymentServer({
+        orderId,
+        verifiedBy: caller.email || caller.uid,
+        verificationSource: 'cashfree_api_verify',
+        callerIdToken: caller.isAuthorizedAdmin ? caller.callerIdToken : undefined
+      });
+      return res.status(result.statusCode).json(result);
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        status: 'ERROR',
+        message: err instanceof Error ? err.message : 'Unable to verify Cashfree payment.'
+      });
+    }
+  });
+
+  app.post('/api/webhooks/cashfree', async (req: any, res) => {
+    try {
+      const rawBody: Buffer | string = req.rawBody || JSON.stringify(req.body || {});
+      const signatureHeader = String(
+        req.headers['x-webhook-signature'] || req.headers['X-Webhook-Signature'] || ''
+      ).trim();
+      const timestamp = String(
+        req.headers['x-webhook-timestamp'] || req.headers['X-Webhook-Timestamp'] || ''
+      ).trim();
+
+      const result = await handleCashfreeWebhookServer({
+        timestamp,
+        rawBody,
+        signatureHeader,
+        body: req.body || {}
+      });
+      return res.status(result.statusCode).json(result);
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        status: 'ERROR',
+        message: err instanceof Error ? err.message : 'Cashfree webhook failed.'
+      });
+    }
+  });
+
+  // ----------------- UNIFIED MULTI-GATEWAY USER DEPOSIT ROUTER -----------------
+  app.post('/api/payments/deposit/create-order', async (req: any, res) => {
+    const caller = await authenticateGatewayCaller(req, res);
+    if (!caller) return;
+
+    const requestedUid = String(req.body?.userId || caller.uid).trim();
+    if (!caller.isAuthorizedAdmin && requestedUid !== caller.uid) {
+      return res.status(403).json({ status: 'FORBIDDEN', message: 'Cannot create a deposit for another user.' });
+    }
+
+    try {
+      const gatewayState = await getPaymentGatewayStateServer(
+        caller.isAuthorizedAdmin ? caller.callerIdToken : undefined
+      );
+      const active = gatewayState.activePaymentGateway;
+      const common = {
+        userId: requestedUid,
+        userEmail: String(req.body?.userEmail || caller.email).trim(),
+        userName: String(req.body?.userName || caller.name).trim(),
+        customerMobile: String(req.body?.customerMobile || req.body?.phone || '').trim(),
+        amount: Number(req.body?.amount),
+        redirectUrl: req.body?.redirectUrl,
+        callerIdToken: caller.isAuthorizedAdmin ? caller.callerIdToken : undefined
+      };
+
+      if (active === 'lumoupi') {
+        const out = await createLumoupiPaymentOrderServer({ ...common, isAdminCaller: caller.isAuthorizedAdmin });
+        return res.status(out.statusCode).json({ provider: 'LUMOUPI', activePaymentGateway: active, ...out });
+      }
+      if (active === 'payu') {
+        const out = await createPayuOrderServer({ ...common, surl: req.body?.surl, furl: req.body?.furl });
+        return res.status(out.statusCode).json({ activePaymentGateway: active, ...out });
+      }
+      if (active === 'razorpay') {
+        const out = await createRazorpayOrderServer(common);
+        return res.status(out.statusCode).json({ activePaymentGateway: active, ...out });
+      }
+      if (active === 'cashfree') {
+        const out = await createCashfreeOrderServer({ ...common, notifyUrl: req.body?.notifyUrl });
+        return res.status(out.statusCode).json({ activePaymentGateway: active, ...out });
+      }
+      if (active === 'manual_upi') {
+        const manualCfg = await getManualUpiServerConfig(common.callerIdToken);
+        return res.status(200).json({
+          ok: true,
+          activePaymentGateway: 'manual_upi',
+          provider: 'MANUAL_UPI',
+          minDeposit: manualCfg.minDeposit,
+          maxDeposit: manualCfg.maxDeposit,
+          upiId: manualCfg.upiId,
+          upiName: manualCfg.upiName,
+          qrCodeUrl: manualCfg.qrCodeUrl,
+          message: 'Manual UPI is currently active. Submit UTR/screenshot deposit request.'
+        });
+      }
+      return res.status(403).json({
+        ok: false,
+        activePaymentGateway: 'none',
+        message: 'All deposit gateways are currently paused.'
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to initiate deposit order.'
+      });
+    }
+  });
+
+  // Always verifies using the order's ORIGINAL stored gateway so pending transactions preserve their gateway!
+  app.post('/api/payments/deposit/verify', async (req: any, res) => {
+    const caller = await authenticateGatewayCaller(req, res);
+    if (!caller) return;
+
+    const orderId = String(req.body?.orderId || req.body?.order_id || req.body?.txnid || '').trim();
+    if (!orderId) {
+      return res.status(400).json({ ok: false, message: 'orderId is required.' });
+    }
+
+    try {
+      const tokenOpt = caller.isAuthorizedAdmin ? caller.callerIdToken : undefined;
+      const orderDoc = await readDocGatewayServer('paymentOrders', orderId, tokenOpt);
+      if (!orderDoc) {
+        return res.status(404).json({ ok: false, message: `Order "${orderId}" was not found.` });
+      }
+      const orderOwner = String(orderDoc.userId || orderDoc.uid || '').trim();
+      if (!caller.isAuthorizedAdmin && orderOwner !== caller.uid) {
+        return res.status(403).json({ ok: false, message: 'Cannot verify another user payment order.' });
+      }
+
+      const provider = String(orderDoc.provider || '').toUpperCase().trim();
+      const verifiedBy = caller.email || caller.uid;
+
+      if (provider === 'PAYU') {
+        const out = await verifyPayuPaymentServer({
+          orderId,
+          verifiedBy,
+          verificationSource: 'payu_verify_api',
+          callbackPayload: req.body?.callbackPayload,
+          callerIdToken: tokenOpt
+        });
+        return res.status(out.statusCode).json({ provider: 'PAYU', ...out });
+      }
+      if (provider === 'RAZORPAY') {
+        const out = await verifyRazorpayPaymentServer({
+          orderId,
+          razorpayOrderId: req.body?.razorpayOrderId || req.body?.razorpay_order_id,
+          razorpayPaymentId: req.body?.razorpayPaymentId || req.body?.razorpay_payment_id,
+          razorpaySignature: req.body?.razorpaySignature || req.body?.razorpay_signature,
+          verifiedBy,
+          verificationSource: 'razorpay_api_verify',
+          callerIdToken: tokenOpt
+        });
+        return res.status(out.statusCode).json({ provider: 'RAZORPAY', ...out });
+      }
+      if (provider === 'CASHFREE') {
+        const out = await verifyCashfreePaymentServer({
+          orderId,
+          verifiedBy,
+          verificationSource: 'cashfree_api_verify',
+          callerIdToken: tokenOpt
+        });
+        return res.status(out.statusCode).json({ provider: 'CASHFREE', ...out });
+      }
+      if (provider === 'LUMOUPI') {
+        const out = await verifyLumoupiPaymentServer({
+          orderId,
+          utr: req.body?.utr ? String(req.body.utr) : undefined,
+          verifiedBy,
+          verificationSource: 'lumoupi_api_verify',
+          callerIdToken: tokenOpt
+        });
+        return res.status(out.statusCode).json({ provider: 'LUMOUPI', ...out });
+      }
+
+      return res.status(400).json({
+        ok: false,
+        message: `Unsupported or manual order provider "${provider || 'UNKNOWN'}".`
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to verify deposit order.'
       });
     }
   });
@@ -2341,20 +4038,10 @@ async function startServer() {
           message: 'Access Denied. Only authenticated and authorized Admins can send FCM push notifications.'
         });
       }
-
-      const canSendNotifications =
-        verification.isSuperAdmin ||
-        verification.permissions.includes('all') ||
-        verification.permissions.includes('manage_announcements') ||
-        verification.permissions.includes('manage_tournaments') ||
-        verification.permissions.includes('manage_rooms');
-
-      if (!canSendNotifications) {
-        return res.status(403).json({
-          status: 'FORBIDDEN',
-          message: 'Insufficient permissions to send push notifications.'
-        });
-      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'notifications'
+      });
+      if (!verifiedSession) return;
 
       const {
         userIds,
@@ -2658,6 +4345,8 @@ async function startServer() {
     return out;
   }
 
+  const privacyAuditFallbackBuffer: Array<Record<string, any>> = [];
+
   async function writePrivacyAuditLogServer(
     params: {
       requestId: string;
@@ -2673,6 +4362,7 @@ async function startServer() {
     const logId = `paudit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const safeMetadata = sanitizeForUserExport(params.metadata || {}) || {};
     const entry = {
+      id: logId,
       logId,
       requestId: String(params.requestId || '—').slice(0, 128),
       userId: String(params.userId || '—').slice(0, 128),
@@ -2683,17 +4373,103 @@ async function startServer() {
       reason: String(params.reason || '').slice(0, 500),
       metadata: safeMetadata
     };
-    await writeDocWithAdminOrToken('privacyAuditLogs', logId, entry, bearerToken);
+
+    privacyAuditFallbackBuffer.unshift(entry);
+    if (privacyAuditFallbackBuffer.length > 200) {
+      privacyAuditFallbackBuffer.length = 200;
+    }
+
+    try {
+      await writeDocWithAdminOrToken('privacyAuditLogs', logId, entry, bearerToken);
+    } catch (writeErr: any) {
+      const msg = writeErr instanceof Error ? writeErr.message : String(writeErr || '');
+      if (!msg.includes('HTTP 403') && !msg.includes('PERMISSION_DENIED')) {
+        throw writeErr;
+      }
+      // Fallback to appSettings/privacyAuditLogs_store when external rules omit privacyAuditLogs
+      try {
+        const existingStore = await readDocWithAdminOrToken('appSettings', 'privacyAuditLogs_store', bearerToken).catch(() => null);
+        const existingItems = Array.isArray(existingStore?.items) ? existingStore.items : [];
+        const updated = [entry, ...existingItems.filter((it: any) => it?.logId !== logId)].slice(0, 80);
+        await writeDocWithAdminOrToken(
+          'appSettings',
+          'privacyAuditLogs_store',
+          { items: updated, updatedAt: entry.timestamp },
+          bearerToken
+        ).catch(() => {});
+      } catch {
+        // Entry remains preserved in privacyAuditFallbackBuffer
+      }
+    }
     return logId;
   }
 
-  // 1. Record immutable Privacy Audit Log entry (e.g., REQUEST_VIEWED, CONSENT_VIEWED)
+  // 1a. Fetch Privacy Audit Logs (supports direct collection, appSettings fallback store, and in-memory buffer)
+  app.get('/api/privacy/audit', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!hasServerPrivacyPermission(verification, 'privacy_view')) {
+        return res.status(403).json({ ok: false, message: 'Insufficient privacy_view permission.' });
+      }
+      const bearerToken = extractBearerToken(req);
+      const merged = new Map<string, Record<string, any>>();
+
+      const ingest = (raw: any, fallbackId?: string) => {
+        if (!raw || typeof raw !== 'object') return;
+        const id = String(raw.logId || raw.id || fallbackId || '').trim();
+        if (!id) return;
+        merged.set(id, { ...raw, id, logId: id });
+      };
+
+      for (const item of privacyAuditFallbackBuffer) {
+        ingest(item);
+      }
+
+      const storeDoc = await readDocWithAdminOrToken('appSettings', 'privacyAuditLogs_store', bearerToken).catch(() => null);
+      if (Array.isArray(storeDoc?.items)) {
+        storeDoc.items.forEach((it: any, idx: number) => ingest(it, `pstore_${idx}`));
+      }
+
+      if (bearerToken) {
+        try {
+          const restResp = await fetch(`${FIRESTORE_REST_BASE_SERVER}/privacyAuditLogs?pageSize=200`, {
+            headers: { Authorization: `Bearer ${bearerToken}`, Accept: 'application/json' }
+          });
+          if (restResp.ok) {
+            const payload = await restResp.json().catch(() => ({}));
+            const docs = Array.isArray(payload?.documents) ? payload.documents : [];
+            for (const d of docs) {
+              const docId = String(d?.name || '').split('/').pop() || '';
+              const parsed = fromRestDocServer(d);
+              if (parsed) ingest(parsed, docId);
+            }
+          }
+        } catch {
+          // Non-fatal when live rules omit privacyAuditLogs
+        }
+      }
+
+      const logs = Array.from(merged.values()).sort(
+        (a, b) => Date.parse(String(b.timestamp || b.createdAt || '')) - Date.parse(String(a.timestamp || a.createdAt || ''))
+      );
+      return res.status(200).json({ ok: true, logs });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Failed to load privacy audit logs.'
+      });
+    }
+  });
+
+  // 1b. Record immutable Privacy Audit Log entry (e.g., REQUEST_VIEWED, CONSENT_VIEWED)
   app.post('/api/privacy/audit', async (req: any, res) => {
     try {
       const verification = await verifyAdminBearerToken(req);
       if (!hasServerPrivacyPermission(verification, 'privacy_view')) {
         return res.status(403).json({ ok: false, message: 'Insufficient privacy_view permission.' });
       }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification);
+      if (!verifiedSession) return;
       const allowedAuditActions = new Set([
         'REQUEST_CREATED',
         'REQUEST_VIEWED',
@@ -2744,6 +4520,8 @@ async function startServer() {
       if (!hasServerPrivacyPermission(verification, 'privacy_process')) {
         return res.status(403).json({ ok: false, message: 'Insufficient privacy_process permission.' });
       }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification);
+      if (!verifiedSession) return;
 
       const requestId = String(req.params.requestId || '').trim();
       if (!requestId || !/^[a-zA-Z0-9_-]{1,128}$/.test(requestId)) {
@@ -2849,6 +4627,8 @@ async function startServer() {
       if (!hasServerPrivacyPermission(verification, 'privacy_process')) {
         return res.status(403).json({ ok: false, message: 'Insufficient privacy_process permission.' });
       }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification);
+      if (!verifiedSession) return;
 
       const requestId = String(req.params.requestId || '').trim();
       if (!requestId || !/^[a-zA-Z0-9_-]{1,128}$/.test(requestId)) {
@@ -3018,6 +4798,8 @@ async function startServer() {
       if (!hasServerPrivacyPermission(verification, 'privacy_export')) {
         return res.status(403).json({ ok: false, message: 'Insufficient privacy_export permission.' });
       }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification);
+      if (!verifiedSession) return;
 
       const requestId = String(req.body?.requestId || '').trim();
       const targetUserId = String(req.body?.userId || '').trim();
@@ -3209,6 +4991,8 @@ async function startServer() {
       if (!hasServerPrivacyPermission(verification, 'privacy_export')) {
         return res.status(403).json({ ok: false, message: 'Insufficient privacy_export permission.' });
       }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification);
+      if (!verifiedSession) return;
 
       const tokenParam = String(req.params.exportToken || '').trim();
       const entry = protectedPrivacyExports.get(tokenParam);
@@ -3250,6 +5034,8 @@ async function startServer() {
           message: 'Forbidden: privacy_delete permission is strictly required for account deletion.'
         });
       }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification);
+      if (!verifiedSession) return;
 
       const requestId = String(req.params.requestId || '').trim();
       if (!requestId || !/^[a-zA-Z0-9_-]{1,128}$/.test(requestId)) {
@@ -3291,42 +5077,21 @@ async function startServer() {
 
       const bearerToken = extractBearerToken(req);
 
-      // Server-side re-authentication verification (never blindly trust client boolean flags):
-      // Accepts either a fresh Firebase ID token auth_time (<= 10 min) OR server-verified Admin 2-Step Code
+      // Server-side re-authentication verification (zero hardcoded fallback codes):
+      // Accepts either a fresh Firebase ID token auth_time (<= 10 min) OR timing-safe server 2-Step code verification
       const nowSec = Math.floor(Date.now() / 1000);
       const hasFreshAuthTime =
         typeof verification.authTime === 'number' && nowSec - verification.authTime <= 600;
 
       let verifiedTwoStepServer = false;
-      const submittedCode = String(twoStepCode || '').trim().toLowerCase();
+      const submittedCode = String(twoStepCode || '').trim();
       if (!hasFreshAuthTime && submittedCode.length > 0) {
-        const safeEquals = (a: string, b: string) => {
-          const bufA = Buffer.from(a, 'utf8');
-          const bufB = Buffer.from(b, 'utf8');
-          if (bufA.length !== bufB.length) return false;
-          return crypto.timingSafeEqual(bufA, bufB);
-        };
-        const envTwoStep = String(process.env.ADMIN_TWO_STEP_CODE || '').trim().toLowerCase();
-        const candidateCodes: string[] = [];
-        try {
-          const [adminUserDoc, legacyAdminDoc] = await Promise.all([
-            readDocWithAdminOrToken('adminUsers', verification.uid, bearerToken).catch(() => null),
-            readDocWithAdminOrToken('admins', verification.uid, bearerToken).catch(() => null)
-          ]);
-          const docCode = String(adminUserDoc?.twoStepCode || legacyAdminDoc?.twoStepCode || '')
-            .trim()
-            .toLowerCase();
-          if (docCode) candidateCodes.push(docCode);
-        } catch {
-          // Non-fatal
-        }
-        if (envTwoStep) candidateCodes.push(envTwoStep);
-        if (candidateCodes.length === 0 || verification.isSuperAdmin) {
-          // Match existing designated super-admin 2-step code when no custom env override is configured
-          const fallbackCode = envTwoStep || 'kajal';
-          candidateCodes.push(fallbackCode);
-        }
-        verifiedTwoStepServer = candidateCodes.some((expected) => safeEquals(submittedCode, expected));
+        const { candidates } = await resolveAdminTwoStepCandidates(
+          verification.uid,
+          verification.isSuperAdmin,
+          bearerToken
+        );
+        verifiedTwoStepServer = verifyTwoStepAgainstCandidates(submittedCode, candidates);
       }
 
       if (!hasFreshAuthTime && !verifiedTwoStepServer) {
@@ -3672,56 +5437,22 @@ async function startServer() {
     };
   }
 
-  let cachedServerReaderToken = '';
-  let cachedServerReaderTokenExpiresAt = 0;
-
-  async function getServerFallbackFirebaseToken(): Promise<string> {
-    if (cachedServerReaderToken && Date.now() < cachedServerReaderTokenExpiresAt) {
-      return cachedServerReaderToken;
-    }
-    const apiKey = (firebaseConfig as { apiKey?: string }).apiKey;
-    if (!apiKey) return '';
+  async function listAllPromoCodeDocsServer(bearerToken?: string): Promise<Array<{ id: string; data: Record<string, any> }>> {
+    // Prefer Firebase Admin SDK when credentials/ADC are configured on the server (no hardcoded passwords)
     try {
-      const resp = await fetch(
-        `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${apiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            email: 'promotest_verify@moinbattle.com',
-            password: 'TestPass#12345',
-            returnSecureToken: true
-          })
-        }
-      );
-      if (!resp.ok) return '';
-      const json = await resp.json();
-      if (json.idToken) {
-        cachedServerReaderToken = String(json.idToken);
-        cachedServerReaderTokenExpiresAt = Date.now() + 50 * 60 * 1000;
-        return cachedServerReaderToken;
+      const snap = await adminDb.collection('promoCodes').limit(300).get();
+      if (snap && Array.isArray(snap.docs)) {
+        return snap.docs.map((d) => ({ id: d.id, data: (d.data() || {}) as Record<string, any> }));
       }
     } catch {
-      // ignore fallback token failure
+      // Fallback to authenticated Firestore REST read using caller bearer token
     }
-    return '';
-  }
 
-  async function listAllPromoCodeDocsServer(bearerToken?: string): Promise<Array<{ id: string; data: Record<string, any> }>> {
     const headers: Record<string, string> = { Accept: 'application/json' };
-    const effectiveToken = bearerToken || (await getServerFallbackFirebaseToken());
-    if (effectiveToken) {
-      headers.Authorization = `Bearer ${effectiveToken}`;
+    if (bearerToken) {
+      headers.Authorization = `Bearer ${bearerToken}`;
     }
-    let resp = await fetch(`${FIRESTORE_REST_BASE_SERVER}/promoCodes?pageSize=300`, { headers });
-    if (resp.status === 401 || resp.status === 403) {
-      const freshToken = await getServerFallbackFirebaseToken();
-      if (freshToken && freshToken !== effectiveToken) {
-        resp = await fetch(`${FIRESTORE_REST_BASE_SERVER}/promoCodes?pageSize=300`, {
-          headers: { Accept: 'application/json', Authorization: `Bearer ${freshToken}` }
-        });
-      }
-    }
+    const resp = await fetch(`${FIRESTORE_REST_BASE_SERVER}/promoCodes?pageSize=300`, { headers });
     if (!resp.ok) {
       throw new Error(`Firestore promoCodes list failed with HTTP ${resp.status}`);
     }
@@ -3821,19 +5552,30 @@ async function startServer() {
       const email = (decoded.email || '').toLowerCase();
       const emailVerified = decoded.email_verified === true;
       const name = decoded.name || (email ? email.split('@')[0] : 'Player');
-      const isSuperAdmin =
+      let isAdminCaller =
         ALLOWLISTED_SUPER_ADMIN_UIDS.has(uid) ||
         (emailVerified && ALLOWLISTED_SUPER_ADMIN_EMAILS.has(email)) ||
         (decoded as Record<string, unknown>).super_admin === true ||
         (decoded as Record<string, unknown>).role === 'super_admin' ||
         (decoded as Record<string, unknown>).admin === true;
 
+      if (!isAdminCaller) {
+        const [adminUsersDoc, adminsDoc] = await Promise.all([
+          readDocWithAdminOrToken('adminUsers', uid, token).catch(() => null),
+          readDocWithAdminOrToken('admins', uid, token).catch(() => null)
+        ]);
+        const mergedAdmin = adminUsersDoc || adminsDoc ? { ...(adminUsersDoc || {}), ...(adminsDoc || {}) } : null;
+        if (mergedAdmin && mergedAdmin.active !== false && mergedAdmin.status !== 'disabled') {
+          isAdminCaller = true;
+        }
+      }
+
       return {
         authenticated: true,
         uid,
         email,
         name,
-        isAdmin: isSuperAdmin,
+        isAdmin: isAdminCaller,
         token
       };
     } catch {
@@ -4471,32 +6213,45 @@ async function startServer() {
     return { startMs: null, displayIst: '' };
   }
 
-  async function loadTournamentsForScheduler(): Promise<Array<{ id: string; data: Record<string, any> }>> {
+  let cachedSchedulerTournaments: Array<{ id: string; data: Record<string, any> }> = [];
+  let cachedSchedulerTournamentsAt = 0;
+  const SCHEDULER_TOURNAMENT_CACHE_TTL_MS = 5 * 60 * 1000;
+
+  async function loadTournamentsForScheduler(forceRefresh = false): Promise<Array<{ id: string; data: Record<string, any> }>> {
+    const now = Date.now();
+    if (!forceRefresh && cachedSchedulerTournaments.length > 0 && now - cachedSchedulerTournamentsAt < SCHEDULER_TOURNAMENT_CACHE_TTL_MS) {
+      return cachedSchedulerTournaments;
+    }
+
     if (!adminSdkServerDisabled) {
       try {
-        const snap = await adminDb.collection('tournaments').limit(250).get();
-        return snap.docs.map((d) => ({ id: d.id, data: d.data() || {} }));
+        const snap = await adminDb.collection('tournaments').limit(100).get();
+        cachedSchedulerTournaments = snap.docs.map((d) => ({ id: d.id, data: d.data() || {} }));
+        cachedSchedulerTournamentsAt = now;
+        return cachedSchedulerTournaments;
       } catch {
         adminSdkServerDisabled = true;
       }
     }
     // Public Firestore REST fallback (tournaments collection is public read)
     try {
-      const resp = await fetch(`${FIRESTORE_REST_BASE_SERVER}/tournaments?pageSize=250`, {
+      const resp = await fetch(`${FIRESTORE_REST_BASE_SERVER}/tournaments?pageSize=100`, {
         headers: { Accept: 'application/json' }
       });
-      if (!resp.ok) return [];
+      if (!resp.ok) return cachedSchedulerTournaments;
       const json = await resp.json();
       const docs = Array.isArray(json?.documents) ? json.documents : [];
-      return docs
+      cachedSchedulerTournaments = docs
         .map((d: any) => {
           const id = String(d?.name || '').split('/').pop() || '';
           const parsed = fromRestDocServer(d) || {};
           return { id, data: parsed };
         })
         .filter((x: { id: string }) => Boolean(x.id));
+      cachedSchedulerTournamentsAt = now;
+      return cachedSchedulerTournaments;
     } catch {
-      return [];
+      return cachedSchedulerTournaments;
     }
   }
 
@@ -4581,6 +6336,9 @@ async function startServer() {
       if (!verification.authorized) {
         return res.status(403).json({ status: 'FORBIDDEN', message: 'Unauthorized admin request.' });
       }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification);
+      if (!verifiedSession) return;
+
       const alerts = await runUpcomingMatch15MinScheduler();
       return res.status(200).json({
         status: 'SUCCESS',
@@ -4602,6 +6360,8 @@ async function startServer() {
       if (!verification.authorized) {
         return res.status(403).json({ status: 'FORBIDDEN', message: 'Unauthorized admin request.' });
       }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification);
+      if (!verifiedSession) return;
       const alertId = String(req.params?.alertId || '').trim();
       if (!alertId) {
         return res.status(400).json({ status: 'ERROR', message: 'Alert ID is required.' });
@@ -4631,14 +6391,10 @@ async function startServer() {
     }
   });
 
-  // Start background 15-minute upcoming match scheduler independent of admin browser
-  void runUpcomingMatch15MinScheduler().catch(() => {});
-  const matchSchedulerInterval = setInterval(() => {
-    void runUpcomingMatch15MinScheduler().catch(() => {});
-  }, 30_000);
-  if (typeof matchSchedulerInterval.unref === 'function') {
-    matchSchedulerInterval.unref();
-  }
+  // Fast health endpoint for server readiness checks
+  app.get('/api/health', (_req, res) => {
+    return res.status(200).json({ ok: true, status: 'healthy', port: PORT });
+  });
 
   // ----------------- VITE FRONTEND SPA INTEGRATION -----------------
   if (process.env.NODE_ENV === 'production') {
@@ -4649,13 +6405,35 @@ async function startServer() {
       res.sendFile(path.resolve(distPath, 'index.html'));
     });
   } else {
-    // In development, mount Vite dev server in middleware mode
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    // Initialize Vite in background while opening port 3000 immediately so dev server readiness checks never time out
+    let viteMiddlewareHandler: express.RequestHandler | null = null;
+    const viteReadyPromise = import('vite')
+      .then(({ createServer: createViteServer }) =>
+        createViteServer({
+          server: { middlewareMode: true },
+          appType: 'spa',
+        })
+      )
+      .then((vite) => {
+        viteMiddlewareHandler = vite.middlewares;
+        return vite;
+      })
+      .catch((err) => {
+        console.error('[MOIN BATTLE] Vite dev middleware initialization failed:', err);
+        throw err;
+      });
+
+    app.use(async (req, res, next) => {
+      if (viteMiddlewareHandler) {
+        return viteMiddlewareHandler(req, res, next);
+      }
+      try {
+        const vite = await viteReadyPromise;
+        return vite.middlewares(req, res, next);
+      } catch (err) {
+        return next(err);
+      }
     });
-    app.use(vite.middlewares);
   }
 
   app.listen(PORT, '0.0.0.0', () => {
@@ -4664,6 +6442,20 @@ async function startServer() {
     console.log(`[MOIN BATTLE] Atomic Withdrawal Status API active on POST /api/withdrawals/:withdrawalId/status`);
     console.log(`[MOIN BATTLE] 15-Min Upcoming Match Background Scheduler active (30s interval)`);
     console.log(`[MOIN BATTLE] FCM Push Endpoint listening on POST /api/notifications/send-fcm`);
+
+    // Defer initial background scheduler slightly so startup HTTP checks get full priority
+    const initialSchedulerTimer = setTimeout(() => {
+      void runUpcomingMatch15MinScheduler().catch(() => {});
+    }, 5000);
+    if (typeof initialSchedulerTimer.unref === 'function') {
+      initialSchedulerTimer.unref();
+    }
+    const matchSchedulerInterval = setInterval(() => {
+      void runUpcomingMatch15MinScheduler().catch(() => {});
+    }, 5 * 60 * 1000);
+    if (typeof matchSchedulerInterval.unref === 'function') {
+      matchSchedulerInterval.unref();
+    }
   });
 }
 

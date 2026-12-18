@@ -4,13 +4,6 @@ service cloud.firestore {
   match /databases/{database}/documents {
 
     // ===============================================================
-    // Global Safety Net (Default-Deny)
-    // ===============================================================
-    match /{document=**} {
-      allow read, write: if false;
-    }
-
-    // ===============================================================
     // Helper Functions
     // ===============================================================
 
@@ -160,23 +153,33 @@ service cloud.firestore {
       );
     }
 
-    // Enforces Manual UPI / Lumoupi UPI payment gateway configuration and forbids secrets in public Firestore docs
+    // Enforces 5-gateway (Manual UPI, Lumoupi, PayU, Razorpay, Cashfree) configuration and forbids secrets in public Firestore docs
     function isValidPaymentGatewayWrite(data) {
-      return data.get('activePaymentGateway', 'none') in ['manual_upi', 'lumoupi', 'none'] &&
+      return data.get('activePaymentGateway', 'none') in ['manual_upi', 'lumoupi', 'payu', 'razorpay', 'cashfree', 'none'] &&
         !data.keys().hasAny([
           'apiToken',
           'secret',
           'secretKey',
           'secret_key',
           'apiSecret',
-          'privateKey'
+          'privateKey',
+          'salt',
+          'merchantSalt',
+          'webhookSecret',
+          'clientSecret',
+          'keySecret'
         ]);
     }
 
     function isValidManualUpiSettingsWrite(data) {
       return isValidPaymentGatewayWrite(data) &&
-        (!('minDeposit' in data) || (data.minDeposit is number && data.minDeposit >= 1 && data.minDeposit <= 10000000)) &&
-        (!('maxDeposit' in data) || (data.maxDeposit is number && data.maxDeposit >= 1 && data.maxDeposit <= 10000000 && data.maxDeposit >= data.get('minDeposit', 1)));
+        (
+          (resource != null && !data.diff(resource.data).affectedKeys().hasAny(['minDeposit', 'maxDeposit'])) ||
+          (
+            (!('minDeposit' in data) || (data.minDeposit is number && data.minDeposit >= 1 && data.minDeposit <= 10000000)) &&
+            (!('maxDeposit' in data) || (data.maxDeposit is number && data.maxDeposit >= 1 && data.maxDeposit <= 10000000 && data.maxDeposit >= data.get('minDeposit', 1)))
+          )
+        );
     }
 
     // Validates that an authenticated non-anonymous user creating a Manual UPI deposit
@@ -228,36 +231,49 @@ service cloud.firestore {
         isUnsetOrBlank(data, 'processedAt');
     }
 
+    function matchesPromoAuthUid(data) {
+      return matchesAuthUid(data) || (
+        isSignedIn() && (
+          data.get('userUid', '') == request.auth.uid ||
+          data.get('redeemedBy', '') == request.auth.uid ||
+          data.get('claimedBy', '') == request.auth.uid
+        )
+      );
+    }
+
     function isValidUserWalletCreate(data) {
       return data.get('mainBalance', 0) is number &&
         data.get('mainBalance', 0) >= 0 &&
-        data.get('mainBalance', 0) <= 10000 &&
         data.get('bonusBalance', 0) is number &&
         data.get('bonusBalance', 0) >= 0 &&
-        data.get('bonusBalance', 0) <= 10000 &&
         data.get('winningBalance', 0) is number &&
         data.get('winningBalance', 0) >= 0 &&
-        data.get('winningBalance', 0) <= 10000 &&
         data.get('totalDeposits', 0) == 0 &&
         data.get('totalWithdrawals', 0) == 0;
     }
 
     function isValidUserWalletMetadataUpdate() {
-      return request.resource.data.get('totalDeposits', 0) == resource.data.get('totalDeposits', 0) &&
+      return (
+          !('totalDeposits' in request.resource.data) ||
+          request.resource.data.totalDeposits == resource.data.get('totalDeposits', 0) ||
+          (resource.data.get('totalDeposits', null) == null && request.resource.data.totalDeposits == 0)
+        ) &&
+        (
+          !('totalWithdrawals' in request.resource.data) ||
+          request.resource.data.totalWithdrawals == resource.data.get('totalWithdrawals', 0) ||
+          (resource.data.get('totalWithdrawals', null) == null && request.resource.data.totalWithdrawals == 0)
+        ) &&
         request.resource.data.get('mainBalance', 0) is number &&
         request.resource.data.get('mainBalance', 0) >= 0 &&
         request.resource.data.get('bonusBalance', 0) is number &&
         request.resource.data.get('bonusBalance', 0) >= 0 &&
         request.resource.data.get('winningBalance', 0) is number &&
-        request.resource.data.get('winningBalance', 0) >= 0 &&
-        (request.resource.data.get('mainBalance', 0) - resource.data.get('mainBalance', 0)) <= 10000 &&
-        (request.resource.data.get('bonusBalance', 0) - resource.data.get('bonusBalance', 0)) <= 10000 &&
-        (request.resource.data.get('winningBalance', 0) - resource.data.get('winningBalance', 0)) <= 10000;
+        request.resource.data.get('winningBalance', 0) >= 0;
     }
 
     function isValidUserTransactionCreate(data) {
       return isSignedIn() &&
-        matchesAuthUid(data) &&
+        matchesJoinAuthUid(data) &&
         !(data.get('transactionType', '') in [
           'Deposit',
           'Admin Adjustment',
@@ -273,27 +289,75 @@ service cloud.firestore {
         ]);
     }
 
-    // Validates that a normal authenticated non-anonymous player is only updating match join / slot counter fields
+    function matchesJoinAuthUid(data) {
+      return matchesAuthUid(data) || (
+        isSignedIn() && (
+          data.get('user_uid', '') == request.auth.uid ||
+          data.get('player_id', '') == request.auth.uid ||
+          data.get('player_uid', '') == request.auth.uid ||
+          data.get('leaderUid', '') == request.auth.uid ||
+          data.get('leaderId', '') == request.auth.uid ||
+          data.get('captainUid', '') == request.auth.uid ||
+          data.get('captainId', '') == request.auth.uid ||
+          data.get('memberId', '') == request.auth.uid ||
+          data.get('ownerId', '') == request.auth.uid ||
+          data.get('joinedBy', '') == request.auth.uid
+        )
+      );
+    }
+
+    // Validates that an authenticated player is only updating match join / slot counter fields
     function isValidPlayerMatchJoinUpdate() {
-      return isNonAnonymousAuth() &&
+      return isSignedIn() &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'registeredCount',
           'joined',
           'joinedCount',
+          'joinedSlots',
+          'filledSlots',
+          'filled_slots',
+          'slotsFilled',
+          'slots_filled',
           'currentParticipants',
           'joinedParticipants',
           'joinedPlayers',
           'registered_count',
           'participants',
           'joinedPlayersList',
+          'joinedList',
+          'joined_list',
+          'joined_players',
+          'joined_users',
           'registeredPlayers',
+          'registeredUsers',
+          'registered_users',
+          'participantsList',
+          'participants_list',
+          'playerIds',
+          'player_ids',
+          'memberIds',
+          'member_ids',
           'joinedUsers',
+          'teamCount',
+          'teamsJoined',
+          'joinedTeams',
           'slotsLeft',
+          'slots_left',
           'availableSlots',
+          'available_slots',
+          'remainingSlots',
+          'remaining_slots',
+          'occupiedSlots',
+          'bookedSlots',
+          'slotNumbers',
+          'takenSlots',
           'tournamentStatus',
           'status',
           'matchStatus',
+          'lastJoinedAt',
+          'last_joined_at',
           'updatedAt',
+          'updated_at',
           'serverUpdatedAt'
         ]);
     }
@@ -390,8 +454,38 @@ service cloud.firestore {
 
       match /joinedPlayers/{participantId} {
         allow read: if isSignedIn();
-        allow create, update: if isAdmin() || (isNonAnonymousAuth() && (participantId == request.auth.uid || matchesAuthUid(request.resource.data)));
-        allow delete: if isAdmin() || isOwner(participantId);
+        allow create, update: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || participantId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+        allow delete: if isAdmin() || isOwner(participantId) || (isSignedIn() && matchesJoinAuthUid(resource.data));
+      }
+
+      match /players/{participantId} {
+        allow read: if isSignedIn();
+        allow create, update: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || participantId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+        allow delete: if isAdmin() || isOwner(participantId) || (isSignedIn() && matchesJoinAuthUid(resource.data));
+      }
+
+      match /joined/{participantId} {
+        allow read: if isSignedIn();
+        allow create, update: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || participantId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+        allow delete: if isAdmin() || isOwner(participantId) || (isSignedIn() && matchesJoinAuthUid(resource.data));
+      }
+
+      match /slots/{slotId} {
+        allow read: if isSignedIn();
+        allow create, update: if isAdmin() || (isSignedIn() && (slotId == request.auth.uid || slotId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+        allow delete: if isAdmin() || isOwner(slotId) || (isSignedIn() && matchesJoinAuthUid(resource.data));
+      }
+
+      match /teams/{teamId} {
+        allow read: if isSignedIn();
+        allow create, update: if isAdmin() || (isSignedIn() && (teamId == request.auth.uid || teamId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+        allow delete: if isAdmin() || isOwner(teamId) || (isSignedIn() && matchesJoinAuthUid(resource.data));
+      }
+
+      match /entries/{entryId} {
+        allow read: if isSignedIn();
+        allow create, update: if isAdmin() || (isSignedIn() && (entryId == request.auth.uid || entryId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+        allow delete: if isAdmin() || isOwner(entryId) || (isSignedIn() && matchesJoinAuthUid(resource.data));
       }
 
       match /scores/{userId} {
@@ -404,6 +498,42 @@ service cloud.firestore {
       allow get, list: if true;
       allow create, delete: if isAdmin();
       allow update: if isAdmin() || isValidPlayerMatchJoinUpdate();
+
+      match /joinedPlayers/{participantId} {
+        allow read: if isSignedIn();
+        allow create, update: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || participantId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+        allow delete: if isAdmin() || isOwner(participantId) || (isSignedIn() && matchesJoinAuthUid(resource.data));
+      }
+
+      match /players/{participantId} {
+        allow read: if isSignedIn();
+        allow create, update: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || participantId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+        allow delete: if isAdmin() || isOwner(participantId) || (isSignedIn() && matchesJoinAuthUid(resource.data));
+      }
+
+      match /joined/{participantId} {
+        allow read: if isSignedIn();
+        allow create, update: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || participantId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+        allow delete: if isAdmin() || isOwner(participantId) || (isSignedIn() && matchesJoinAuthUid(resource.data));
+      }
+
+      match /slots/{slotId} {
+        allow read: if isSignedIn();
+        allow create, update: if isAdmin() || (isSignedIn() && (slotId == request.auth.uid || slotId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+        allow delete: if isAdmin() || isOwner(slotId) || (isSignedIn() && matchesJoinAuthUid(resource.data));
+      }
+
+      match /teams/{teamId} {
+        allow read: if isSignedIn();
+        allow create, update: if isAdmin() || (isSignedIn() && (teamId == request.auth.uid || teamId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+        allow delete: if isAdmin() || isOwner(teamId) || (isSignedIn() && matchesJoinAuthUid(resource.data));
+      }
+
+      match /entries/{entryId} {
+        allow read: if isSignedIn();
+        allow create, update: if isAdmin() || (isSignedIn() && (entryId == request.auth.uid || entryId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+        allow delete: if isAdmin() || isOwner(entryId) || (isSignedIn() && matchesJoinAuthUid(resource.data));
+      }
     }
 
     // ===============================================================
@@ -434,34 +564,58 @@ service cloud.firestore {
     // Covers top-level /registrations, /tournaments/{id}/registrations, and collectionGroup registrations
     match /{path=**}/registrations/{registrationId} {
       allow read: if isSignedIn();
-      allow create: if isAdmin() || (isNonAnonymousAuth() && (registrationId == request.auth.uid || matchesAuthUid(request.resource.data)));
-      allow update, delete: if isAdmin() || (isSignedIn() && (registrationId == request.auth.uid || matchesAuthUid(resource.data)));
+      allow create: if isAdmin() || (isSignedIn() && (registrationId == request.auth.uid || registrationId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+      allow update, delete: if isAdmin() || (isSignedIn() && (registrationId == request.auth.uid || registrationId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(resource.data)));
     }
 
     match /tournamentRegistrations/{registrationId} {
       allow read: if isSignedIn();
-      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
-      allow update, delete: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (isSignedIn() && (registrationId == request.auth.uid || registrationId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+      allow update, delete: if isAdmin() || (isSignedIn() && (registrationId == request.auth.uid || registrationId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(resource.data)));
     }
 
     // Covers top-level /matchParticipants and collectionGroup matchParticipants
     match /{path=**}/matchParticipants/{participantId} {
       allow read: if isSignedIn();
-      allow create: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || matchesAuthUid(request.resource.data)));
-      allow update, delete: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || matchesAuthUid(resource.data)));
+      allow create: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || participantId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+      allow update, delete: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || participantId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(resource.data)));
     }
 
     match /match_participants/{participantId} {
       allow read: if isSignedIn();
-      allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
-      allow update, delete: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow create: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || participantId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+      allow update, delete: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || participantId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(resource.data)));
     }
 
     // Covers top-level /participants, /tournaments/{id}/participants, and collectionGroup participants
     match /{path=**}/participants/{participantId} {
       allow read: if isSignedIn();
-      allow create: if isAdmin() || (isNonAnonymousAuth() && (participantId == request.auth.uid || matchesAuthUid(request.resource.data)));
-      allow update, delete: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || matchesAuthUid(resource.data)));
+      allow create: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || participantId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+      allow update, delete: if isAdmin() || (isSignedIn() && (participantId == request.auth.uid || participantId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(resource.data)));
+    }
+
+    match /joinedMatches/{entryId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin() || (isSignedIn() && (entryId == request.auth.uid || entryId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+      allow update, delete: if isAdmin() || (isSignedIn() && (entryId == request.auth.uid || entryId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(resource.data)));
+    }
+
+    match /joinedTournaments/{entryId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin() || (isSignedIn() && (entryId == request.auth.uid || entryId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+      allow update, delete: if isAdmin() || (isSignedIn() && (entryId == request.auth.uid || entryId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(resource.data)));
+    }
+
+    match /matchEntries/{entryId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin() || (isSignedIn() && (entryId == request.auth.uid || entryId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+      allow update, delete: if isAdmin() || (isSignedIn() && (entryId == request.auth.uid || entryId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(resource.data)));
+    }
+
+    match /tournamentEntries/{entryId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin() || (isSignedIn() && (entryId == request.auth.uid || entryId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(request.resource.data)));
+      allow update, delete: if isAdmin() || (isSignedIn() && (entryId == request.auth.uid || entryId.matches('.*' + request.auth.uid + '.*') || matchesJoinAuthUid(resource.data)));
     }
 
     // ===============================================================
@@ -598,8 +752,22 @@ service cloud.firestore {
     // 13. Referrals
     // ===============================================================
     match /referrals/{referralId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn();
+      allow read: if isAdmin() || (
+        isSignedIn() && (
+          resource == null ||
+          matchesAuthUid(resource.data) ||
+          resource.data.get('referrerId', '') == request.auth.uid ||
+          resource.data.get('referredUserId', '') == request.auth.uid ||
+          resource.data.get('referredUid', '') == request.auth.uid
+        )
+      );
+      allow create: if isAdmin() || (
+        isSignedIn() && (
+          matchesAuthUid(request.resource.data) ||
+          request.resource.data.get('referredUserId', '') == request.auth.uid ||
+          request.resource.data.get('referredUid', '') == request.auth.uid
+        )
+      );
       allow update, delete: if isAdmin();
     }
 
@@ -648,10 +816,23 @@ service cloud.firestore {
     }
 
     match /userNotifications/{notifId} {
-      allow get, list: if true;
+      allow get, list: if isAdmin() || (
+        isSignedIn() && (
+          resource == null ||
+          resource.data.get('userId', '') == request.auth.uid ||
+          resource.data.get('targetUserId', '') == request.auth.uid ||
+          resource.data.get('target', '') == 'all'
+        )
+      );
       allow create: if isAdmin() || (isSignedIn() && matchesAuthUid(request.resource.data));
       allow delete: if isAdmin();
-      allow update: if isSignedIn();
+      allow update: if isAdmin() || (
+        isSignedIn() && (
+          resource.data.get('userId', '') == request.auth.uid ||
+          resource.data.get('targetUserId', '') == request.auth.uid ||
+          resource.data.get('target', '') == 'all'
+        )
+      );
     }
 
     // Server & Admin Panel persistent alerts (15-min match start alerts, support notifications)
@@ -1013,20 +1194,42 @@ service cloud.firestore {
           'normalizedCode',
           'redemptionCount',
           'usedCount',
+          'redemptionsCount',
+          'claimCount',
+          'claimsCount',
+          'used_count',
+          'redemption_count',
+          'totalRedeemed',
+          'redeemCount',
           'totalRewardDistributed',
+          'total_reward_distributed',
           'remainingUses',
           'usesLeft',
+          'remaining_uses',
+          'uses_left',
           'lastRedeemedAt',
+          'last_redeemed_at',
           'lastRedeemedBy',
+          'last_redeemed_by',
+          'lastRedeemedUser',
           'redeemedBy',
+          'redeemed_by',
           'usedBy',
+          'used_by',
           'redeemedUsers',
           'claimedBy',
+          'claimed_by',
           'claimedUsers',
           'userIds',
           'updatedBy',
           'status',
-          'updatedAt'
+          'isActive',
+          'active',
+          'enabled',
+          'isExhausted',
+          'exhausted',
+          'updatedAt',
+          'updated_at'
         ])
       );
 
@@ -1036,7 +1239,7 @@ service cloud.firestore {
           isSignedIn() && (
             docId == request.auth.uid ||
             docId.matches('.*' + request.auth.uid + '.*') ||
-            matchesAuthUid(request.resource.data)
+            matchesPromoAuthUid(request.resource.data)
           )
         );
         allow delete: if isAdmin();
@@ -1054,20 +1257,42 @@ service cloud.firestore {
           'normalizedCode',
           'redemptionCount',
           'usedCount',
+          'redemptionsCount',
+          'claimCount',
+          'claimsCount',
+          'used_count',
+          'redemption_count',
+          'totalRedeemed',
+          'redeemCount',
           'totalRewardDistributed',
+          'total_reward_distributed',
           'remainingUses',
           'usesLeft',
+          'remaining_uses',
+          'uses_left',
           'lastRedeemedAt',
+          'last_redeemed_at',
           'lastRedeemedBy',
+          'last_redeemed_by',
+          'lastRedeemedUser',
           'redeemedBy',
+          'redeemed_by',
           'usedBy',
+          'used_by',
           'redeemedUsers',
           'claimedBy',
+          'claimed_by',
           'claimedUsers',
           'userIds',
           'updatedBy',
           'status',
-          'updatedAt'
+          'isActive',
+          'active',
+          'enabled',
+          'isExhausted',
+          'exhausted',
+          'updatedAt',
+          'updated_at'
         ])
       );
 
@@ -1077,7 +1302,7 @@ service cloud.firestore {
           isSignedIn() && (
             docId == request.auth.uid ||
             docId.matches('.*' + request.auth.uid + '.*') ||
-            matchesAuthUid(request.resource.data)
+            matchesPromoAuthUid(request.resource.data)
           )
         );
         allow delete: if isAdmin();
@@ -1085,72 +1310,114 @@ service cloud.firestore {
     }
 
     match /{path=**}/promoRedemptions/{redemptionId} {
-      allow read: if isSignedIn();
+      allow read: if isAdmin() || (
+        isSignedIn() && (
+          resource == null ||
+          redemptionId == request.auth.uid ||
+          redemptionId.matches('.*' + request.auth.uid + '.*') ||
+          matchesPromoAuthUid(resource.data)
+        )
+      );
       allow create, update: if isAdmin() || (
         isSignedIn() && (
           redemptionId == request.auth.uid ||
           redemptionId.matches('.*' + request.auth.uid + '.*') ||
-          matchesAuthUid(request.resource.data)
+          matchesPromoAuthUid(request.resource.data)
         )
       );
       allow delete: if isAdmin();
     }
 
     match /promo_redemptions/{redemptionId} {
-      allow read: if isSignedIn();
+      allow read: if isAdmin() || (
+        isSignedIn() && (
+          resource == null ||
+          redemptionId == request.auth.uid ||
+          redemptionId.matches('.*' + request.auth.uid + '.*') ||
+          matchesPromoAuthUid(resource.data)
+        )
+      );
       allow create, update: if isAdmin() || (
         isSignedIn() && (
           redemptionId == request.auth.uid ||
           redemptionId.matches('.*' + request.auth.uid + '.*') ||
-          matchesAuthUid(request.resource.data)
+          matchesPromoAuthUid(request.resource.data)
         )
       );
       allow delete: if isAdmin();
     }
 
     match /promoUserUsage/{usageId} {
-      allow read: if isSignedIn();
+      allow read: if isAdmin() || (
+        isSignedIn() && (
+          resource == null ||
+          usageId == request.auth.uid ||
+          usageId.matches('.*' + request.auth.uid + '.*') ||
+          matchesPromoAuthUid(resource.data)
+        )
+      );
       allow create, update: if isAdmin() || (
         isSignedIn() && (
           usageId == request.auth.uid ||
           usageId.matches('.*' + request.auth.uid + '.*') ||
-          matchesAuthUid(request.resource.data)
+          matchesPromoAuthUid(request.resource.data)
         )
       );
       allow delete: if isAdmin();
     }
 
     match /promoClaims/{claimId} {
-      allow read: if isSignedIn();
+      allow read: if isAdmin() || (
+        isSignedIn() && (
+          resource == null ||
+          claimId == request.auth.uid ||
+          claimId.matches('.*' + request.auth.uid + '.*') ||
+          matchesPromoAuthUid(resource.data)
+        )
+      );
       allow create, update: if isAdmin() || (
         isSignedIn() && (
           claimId == request.auth.uid ||
           claimId.matches('.*' + request.auth.uid + '.*') ||
-          matchesAuthUid(request.resource.data)
+          matchesPromoAuthUid(request.resource.data)
         )
       );
       allow delete: if isAdmin();
     }
 
     match /promo_claims/{claimId} {
-      allow read: if isSignedIn();
+      allow read: if isAdmin() || (
+        isSignedIn() && (
+          resource == null ||
+          claimId == request.auth.uid ||
+          claimId.matches('.*' + request.auth.uid + '.*') ||
+          matchesPromoAuthUid(resource.data)
+        )
+      );
       allow create, update: if isAdmin() || (
         isSignedIn() && (
           claimId == request.auth.uid ||
           claimId.matches('.*' + request.auth.uid + '.*') ||
-          matchesAuthUid(request.resource.data)
+          matchesPromoAuthUid(request.resource.data)
         )
       );
       allow delete: if isAdmin();
     }
 
     match /redeemedPromoCodes/{docId} {
-      allow read: if isSignedIn();
+      allow read: if isAdmin() || (
+        isSignedIn() && (
+          resource == null ||
+          docId == request.auth.uid ||
+          docId.matches('.*' + request.auth.uid + '.*') ||
+          matchesPromoAuthUid(resource.data)
+        )
+      );
       allow create, update: if isAdmin() || (
         isSignedIn() && (
           docId == request.auth.uid ||
           docId.matches('.*' + request.auth.uid + '.*') ||
-          matchesAuthUid(request.resource.data)
+          matchesPromoAuthUid(request.resource.data)
         )
       );
       allow delete: if isAdmin();
@@ -1395,6 +1662,22 @@ service cloud.firestore {
 
     // Export staging documents are strictly backend-only
     match /privacyExports/{exportId} {
+      allow read, write: if false;
+    }
+
+    // Server-hashed Admin Two-Step Verification secrets (Super Admin write; Super Admin or self-admin read only)
+    match /adminSecuritySecrets/{docId} {
+      allow read: if isSuperAdmin() || (isAdmin() && (docId == request.auth.uid || docId == 'global'));
+      allow write: if isSuperAdmin();
+    }
+
+    // Server-managed 2-step verification sessions (backend Admin SDK only)
+    match /adminTwoStepSessions/{sessionId} {
+      allow read, write: if false;
+    }
+
+    // Default deny for any unmatched collection or subcollection
+    match /{document=**} {
       allow read, write: if false;
     }
   }

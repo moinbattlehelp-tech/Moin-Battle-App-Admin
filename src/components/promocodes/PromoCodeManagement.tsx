@@ -26,15 +26,6 @@ import {
   ShieldCheck, 
   TrendingUp, 
   Download, 
-  ExternalLink,
-  ChevronRight,
-  ChevronLeft,
-  ArrowUp,
-  ArrowDown,
-  Send,
-  Megaphone,
-  Save,
-  Smartphone,
   X,
   Play
 } from 'lucide-react';
@@ -45,8 +36,6 @@ import {
   PromoEligibility, 
   PromoAutoStatus, 
   UserProfile, 
-  TelegramPromoAnnouncement,
-  TelegramPromoSettings,
   getPromoAutoStatus 
 } from '../../types';
 import { 
@@ -63,14 +52,7 @@ import {
   mapToCanonicalPromoErrorMessage,
   fetchUserWallet,
   normalizePromoCodeString,
-  formatUserFacingError,
-  subscribeToTelegramPromoSettings,
-  saveTelegramPromoSettings,
-  toggleTelegramPromotionMasterStatus,
-  addTelegramPromoAnnouncement,
-  updateTelegramPromoAnnouncement,
-  toggleTelegramPromoAnnouncementStatus,
-  deleteTelegramPromoAnnouncement
+  formatUserFacingError
 } from '../../services/adminService';
 
 interface PromoCodeManagementProps {
@@ -86,25 +68,8 @@ export const PromoCodeManagement: React.FC<PromoCodeManagementProps> = ({
   const [redemptions, setRedemptions] = useState<PromoRedemption[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
-  // Tab: 'codes' | 'redemptions' | 'telegram'
-  const [activeView, setActiveView] = useState<'codes' | 'redemptions' | 'telegram'>('codes');
-
-  // Telegram Channel Settings & Multiple Announcements state (synced via Firestore real-time listener)
-  const [telegramSettings, setTelegramSettings] = useState<TelegramPromoSettings>({
-    promotionEnabled: false,
-    isActive: false,
-    active: false,
-    enabled: false,
-    channelName: '',
-    telegramChannelName: '',
-    channelLink: '',
-    telegramChannelLink: '',
-    telegramUrl: '',
-    announcements: [],
-    activeAnnouncements: [],
-    updatedAt: '',
-    updatedBy: ''
-  });
+  // Tab: 'codes' | 'redemptions'
+  const [activeView, setActiveView] = useState<'codes' | 'redemptions'>('codes');
 
   // Search & Filters for Codes
   const [searchTerm, setSearchTerm] = useState('');
@@ -130,7 +95,7 @@ export const PromoCodeManagement: React.FC<PromoCodeManagementProps> = ({
   // Status feedback toast
   const [actionFeedback, setActionFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
-  // Real-time listener for Promo Codes, Redemptions, and Telegram Promo Settings
+  // Real-time listener for Promo Codes and Redemptions
   useEffect(() => {
     setIsLoading(true);
     const unsubCodes = subscribeToPromoCodes(
@@ -147,22 +112,12 @@ export const PromoCodeManagement: React.FC<PromoCodeManagementProps> = ({
     const unsubRedemptions = subscribeToPromoRedemptions(
       (list) => {
         setRedemptions(list);
-      },
-      undefined,
-      (err) => console.error('Redemptions subscription error:', err)
-    );
-
-    const unsubTelegram = subscribeToTelegramPromoSettings(
-      (settings) => {
-        setTelegramSettings(settings);
-      },
-      (err) => console.error('Telegram promo settings subscription error:', err)
+      }
     );
 
     return () => {
       unsubCodes();
       unsubRedemptions();
-      unsubTelegram();
     };
   }, []);
 
@@ -176,6 +131,54 @@ export const PromoCodeManagement: React.FC<PromoCodeManagementProps> = ({
     setCopiedCode(text);
     setTimeout(() => setCopiedCode(null), 2000);
   };
+
+  const handleRefreshRedemptions = async () => {
+    try {
+      const list = await fetchPromoRedemptions();
+      setRedemptions(list);
+      showToast('success', `Refreshed ${list.length} redemption record(s).`);
+    } catch {
+      showToast('error', 'Could not refresh redemption history.');
+    }
+  };
+
+  // Enrich redemptions with known UserProfile & PromoCode metadata so every row shows who redeemed & which code
+  const enrichedRedemptions = useMemo(() => {
+    const userByUid = new Map<string, UserProfile>();
+    users.forEach((u) => {
+      if (u.uid) userByUid.set(u.uid, u);
+      if (u.id) userByUid.set(u.id, u);
+    });
+    const promoById = new Map<string, PromoCode>();
+    const promoByCode = new Map<string, PromoCode>();
+    promoCodes.forEach((p) => {
+      promoById.set(p.id, p);
+      if (p.code) promoByCode.set(p.code, p);
+      if (p.normalizedCode) promoByCode.set(p.normalizedCode, p);
+    });
+
+    return redemptions.map((r) => {
+      const user = r.userId ? userByUid.get(r.userId) : undefined;
+      const promo =
+        (r.promoCodeId ? promoById.get(r.promoCodeId) : undefined) ||
+        (r.code ? promoByCode.get(normalizePromoCodeString(r.code)) : undefined);
+
+      return {
+        ...r,
+        code: r.code || promo?.code || r.promoCodeId || '—',
+        promoCodeId: r.promoCodeId || promo?.id || '',
+        rewardAmount: r.rewardAmount > 0 ? r.rewardAmount : promo?.rewardAmount || 0,
+        balanceType: r.balanceType || promo?.balanceType || 'bonus',
+        userName:
+          r.userName && r.userName !== 'Moin Battle Player'
+            ? r.userName
+            : user?.fullName || user?.userName || user?.freeFireName || user?.ffName || user?.ign || r.userName,
+        userEmail: r.userEmail || user?.email,
+        freeFireName: r.freeFireName || user?.freeFireName || user?.ffName || user?.ign,
+        freeFireUid: r.freeFireUid || user?.freeFireUid || user?.ffUid
+      };
+    });
+  }, [redemptions, users, promoCodes]);
 
   // -------------------------------------------------------------
   // DASHBOARD STATISTICS
@@ -195,7 +198,7 @@ export const PromoCodeManagement: React.FC<PromoCodeManagementProps> = ({
       else if (st === 'fully_used') fullyUsed++;
     });
 
-    redemptions.forEach((r) => {
+    enrichedRedemptions.forEach((r) => {
       if (r.status === 'successful') {
         totalRewardDistributed += Number(r.rewardAmount || 0);
       }
@@ -207,10 +210,10 @@ export const PromoCodeManagement: React.FC<PromoCodeManagementProps> = ({
       disabledCodes: disabled,
       expiredCodes: expired,
       fullyUsedCodes: fullyUsed,
-      totalRedemptions: redemptions.length,
+      totalRedemptions: enrichedRedemptions.length,
       totalRewardDistributed
     };
-  }, [promoCodes, redemptions]);
+  }, [promoCodes, enrichedRedemptions]);
 
   // -------------------------------------------------------------
   // FILTERED PROMO CODES LIST
@@ -239,7 +242,7 @@ export const PromoCodeManagement: React.FC<PromoCodeManagementProps> = ({
   // -------------------------------------------------------------
   const filteredRedemptions = useMemo(() => {
     const now = Date.now();
-    return redemptions.filter((r) => {
+    return enrichedRedemptions.filter((r) => {
       if (redemptionCodeFilter !== 'all' && r.code !== redemptionCodeFilter && r.promoCodeId !== redemptionCodeFilter) {
         return false;
       }
@@ -267,7 +270,7 @@ export const PromoCodeManagement: React.FC<PromoCodeManagementProps> = ({
 
       return true;
     });
-  }, [redemptions, redemptionCodeFilter, redemptionDateFilter, redemptionSearch]);
+  }, [enrichedRedemptions, redemptionCodeFilter, redemptionDateFilter, redemptionSearch]);
 
   // -------------------------------------------------------------
   // ACTIONS: Toggle Status, Delete
@@ -414,17 +417,6 @@ export const PromoCodeManagement: React.FC<PromoCodeManagementProps> = ({
               All Promo Codes ({promoCodes.length})
             </button>
             <button
-              onClick={() => setActiveView('telegram')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-                activeView === 'telegram' 
-                  ? 'bg-sky-500 text-white shadow-md' 
-                  : 'text-sky-400 hover:text-white'
-              }`}
-            >
-              <Send className="w-3 h-3" />
-              <span>Telegram &amp; Announcements ({telegramSettings.announcements.length})</span>
-            </button>
-            <button
               onClick={() => setActiveView('redemptions')}
               className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                 activeView === 'redemptions' 
@@ -432,7 +424,7 @@ export const PromoCodeManagement: React.FC<PromoCodeManagementProps> = ({
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              Redemption History ({redemptions.length})
+              Redemption History ({enrichedRedemptions.length})
             </button>
           </div>
 
@@ -517,17 +509,6 @@ export const PromoCodeManagement: React.FC<PromoCodeManagementProps> = ({
           <div className="text-[10px] text-emerald-500/80 mt-0.5">Credited to wallets</div>
         </div>
       </div>
-
-      {/* ------------------------------------------------------------- */}
-      {/* TELEGRAM CHANNEL SETTINGS & MULTIPLE PROMO ANNOUNCEMENTS       */}
-      {/* ------------------------------------------------------------- */}
-      {(activeView === 'codes' || activeView === 'telegram') && (
-        <TelegramChannelSettingsSection
-          settings={telegramSettings}
-          onShowToast={showToast}
-          onOpenRedeemDialog={() => setIsTestModalOpen(true)}
-        />
-      )}
 
       {/* ------------------------------------------------------------- */}
       {/* VIEW 1: PROMO CODES LIST                                       */}
@@ -863,6 +844,15 @@ export const PromoCodeManagement: React.FC<PromoCodeManagementProps> = ({
                   Reset
                 </button>
               )}
+
+              <button
+                onClick={handleRefreshRedemptions}
+                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                title="Refresh Redemption History"
+              >
+                <RotateCw className="w-3.5 h-3.5" />
+                <span>Refresh</span>
+              </button>
             </div>
           </div>
 
@@ -1171,7 +1161,6 @@ export const PromoCodeManagement: React.FC<PromoCodeManagementProps> = ({
         <TestRedemptionModal
           users={users}
           promoCodes={promoCodes}
-          telegramSettings={telegramSettings}
           onClose={() => setIsTestModalOpen(false)}
           onSuccess={(res) => {
             showToast('success', res.message);
@@ -1945,944 +1934,11 @@ const BulkGenerateModal: React.FC<BulkGenerateModalProps> = ({ onClose, onSucces
 };
 
 // =========================================================================
-// SUBCOMPONENT: TELEGRAM PROMOTION BANNER (USED IN USER APP REDEEM DIALOG)
-// =========================================================================
-interface UserAppTelegramPromoCardProps {
-  telegramSettings: TelegramPromoSettings;
-  defaultDisplayMode?: 'list' | 'carousel';
-}
-
-const UserAppTelegramPromoCard: React.FC<UserAppTelegramPromoCardProps> = ({
-  telegramSettings,
-  defaultDisplayMode = 'list'
-}) => {
-  const [displayMode, setDisplayMode] = useState<'list' | 'carousel'>(defaultDisplayMode);
-  const [activeSlideIndex, setActiveSlideIndex] = useState(0);
-  const [touchStartX, setTouchStartX] = useState<number | null>(null);
-
-  const activeAnnouncements = useMemo(() => {
-    return [...(telegramSettings.announcements || [])]
-      .filter((a) => a && a.isActive && a.message && a.message.trim().length > 0)
-      .sort((a, b) => (a.displayOrder || 1) - (b.displayOrder || 1));
-  }, [telegramSettings.announcements]);
-
-  useEffect(() => {
-    if (activeSlideIndex >= activeAnnouncements.length) {
-      setActiveSlideIndex(0);
-    }
-  }, [activeAnnouncements.length, activeSlideIndex]);
-
-  // Hide the entire Telegram promotion section if Master Promotion Status is OFF
-  // or if there is no channel and no active announcements
-  if (!telegramSettings.promotionEnabled) {
-    return null;
-  }
-
-  const hasChannelInfo =
-    Boolean(telegramSettings.channelName && telegramSettings.channelName.trim()) ||
-    Boolean(telegramSettings.channelLink && telegramSettings.channelLink.trim());
-
-  if (!hasChannelInfo && activeAnnouncements.length === 0) {
-    return null;
-  }
-
-  const safeChannelName = telegramSettings.channelName?.trim() || 'Official Telegram Channel';
-  const safeChannelLink = telegramSettings.channelLink?.trim() || '';
-
-  const handlePrevSlide = () => {
-    if (activeAnnouncements.length <= 1) return;
-    setActiveSlideIndex((prev) => (prev === 0 ? activeAnnouncements.length - 1 : prev - 1));
-  };
-
-  const handleNextSlide = () => {
-    if (activeAnnouncements.length <= 1) return;
-    setActiveSlideIndex((prev) => (prev + 1) % activeAnnouncements.length);
-  };
-
-  return (
-    <div className="rounded-2xl bg-gradient-to-br from-[#071a33] via-[#0a2244] to-[#08172e] border border-sky-500/40 p-4 space-y-3.5 shadow-[0_0_25px_rgba(14,165,233,0.18)]">
-      {/* Top Channel Header + Join Button */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-2xl bg-sky-500/20 border border-sky-400/40 flex items-center justify-center text-sky-400 shrink-0 shadow-[0_0_15px_rgba(56,189,248,0.25)]">
-            <Send className="w-5 h-5" />
-          </div>
-          <div>
-            <div className="flex items-center gap-1.5">
-              <span className="text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-md bg-sky-500/20 text-sky-300 border border-sky-400/30">
-                Official Telegram
-              </span>
-              {activeAnnouncements.length > 0 && (
-                <span className="text-[10px] font-bold text-sky-300/80">
-                  • {activeAnnouncements.length} Active {activeAnnouncements.length === 1 ? 'Update' : 'Updates'}
-                </span>
-              )}
-            </div>
-            <h4 className="text-sm font-black text-white mt-0.5 tracking-wide">
-              {safeChannelName}
-            </h4>
-          </div>
-        </div>
-
-        {safeChannelLink && (
-          <a
-            href={safeChannelLink}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="px-4 py-2 bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 text-white font-extrabold text-xs rounded-xl shadow-[0_0_18px_rgba(14,165,233,0.4)] flex items-center justify-center gap-1.5 transition-all shrink-0 cursor-pointer"
-          >
-            <Send className="w-3.5 h-3.5" />
-            <span>Join Telegram Channel</span>
-            <ExternalLink className="w-3 h-3 opacity-80" />
-          </a>
-        )}
-      </div>
-
-      {/* Active Announcements Section */}
-      {activeAnnouncements.length > 0 && (
-        <div className="space-y-2 pt-2 border-t border-sky-500/25">
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
-              <Megaphone className="w-3.5 h-3.5 text-sky-400" />
-              <span>Promo Code Announcements ({activeAnnouncements.length})</span>
-            </span>
-
-            {activeAnnouncements.length > 1 && (
-              <div className="flex items-center gap-1 bg-[#051122] p-0.5 rounded-lg border border-sky-500/30">
-                <button
-                  type="button"
-                  onClick={() => setDisplayMode('list')}
-                  className={`px-2 py-0.5 rounded text-[10px] font-bold transition-all cursor-pointer ${
-                    displayMode === 'list'
-                      ? 'bg-sky-500 text-white'
-                      : 'text-sky-300/70 hover:text-white'
-                  }`}
-                >
-                  List
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDisplayMode('carousel')}
-                  className={`px-2 py-0.5 rounded text-[10px] font-bold transition-all cursor-pointer ${
-                    displayMode === 'carousel'
-                      ? 'bg-sky-500 text-white'
-                      : 'text-sky-300/70 hover:text-white'
-                  }`}
-                >
-                  Carousel
-                </button>
-              </div>
-            )}
-          </div>
-
-          {displayMode === 'list' || activeAnnouncements.length === 1 ? (
-            <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-              {activeAnnouncements.map((ann, idx) => (
-                <div
-                  key={ann.id}
-                  className="p-2.5 rounded-xl bg-[#051224]/90 border border-sky-500/25 flex items-start gap-2.5 text-xs text-sky-100"
-                >
-                  <span className="px-1.5 py-0.5 rounded-md bg-sky-500/20 border border-sky-400/30 text-[10px] font-mono font-bold text-sky-300 shrink-0 mt-0.5">
-                    #{idx + 1}
-                  </span>
-                  <p className="leading-relaxed break-words flex-1 font-medium">
-                    {ann.message}
-                  </p>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div
-              className="relative p-3 rounded-xl bg-[#051224]/90 border border-sky-500/30 select-none"
-              onTouchStart={(e) => setTouchStartX(e.touches[0]?.clientX ?? null)}
-              onTouchEnd={(e) => {
-                if (touchStartX === null) return;
-                const endX = e.changedTouches[0]?.clientX ?? touchStartX;
-                const delta = endX - touchStartX;
-                if (delta > 35) handlePrevSlide();
-                else if (delta < -35) handleNextSlide();
-                setTouchStartX(null);
-              }}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={handlePrevSlide}
-                  className="p-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/30 text-sky-300 border border-sky-500/30 cursor-pointer shrink-0"
-                  title="Previous announcement"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-
-                <div className="flex-1 text-center px-2">
-                  <p className="text-xs font-medium text-sky-100 leading-relaxed break-words">
-                    {activeAnnouncements[activeSlideIndex]?.message}
-                  </p>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleNextSlide}
-                  className="p-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/30 text-sky-300 border border-sky-500/30 cursor-pointer shrink-0"
-                  title="Next announcement"
-                >
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-
-              {/* Carousel Dots */}
-              <div className="flex items-center justify-center gap-1.5 mt-2.5">
-                {activeAnnouncements.map((ann, idx) => (
-                  <button
-                    key={ann.id}
-                    type="button"
-                    onClick={() => setActiveSlideIndex(idx)}
-                    className={`h-1.5 rounded-full transition-all cursor-pointer ${
-                      idx === activeSlideIndex ? 'w-5 bg-sky-400' : 'w-1.5 bg-sky-500/30 hover:bg-sky-400/60'
-                    }`}
-                  />
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-};
-
-// =========================================================================
-// SUBCOMPONENT: ADMIN WEB – TELEGRAM CHANNEL SETTINGS & ANNOUNCEMENTS
-// =========================================================================
-interface TelegramChannelSettingsSectionProps {
-  settings: TelegramPromoSettings;
-  onShowToast: (type: 'success' | 'error', message: string) => void;
-  onOpenRedeemDialog: () => void;
-}
-
-const SAMPLE_ANNOUNCEMENT_TEMPLATES = [
-  '🎁 New Promo Code Available! Use this code in Moin Battle and claim ₹50 bonus.',
-  '🔥 Special Tournament Promo Code Available! Check our official Telegram channel.',
-  '🎉 New Rewards Available! Join our Telegram channel for updates.',
-  '🏆 Exclusive Moin Battle Bonus! Redeem your promo code now.'
-];
-
-const TelegramChannelSettingsSection: React.FC<TelegramChannelSettingsSectionProps> = ({
-  settings,
-  onShowToast,
-  onOpenRedeemDialog
-}) => {
-  const [promotionEnabled, setPromotionEnabled] = useState<boolean>(Boolean(settings.promotionEnabled));
-  const [channelName, setChannelName] = useState<string>(settings.channelName ?? '');
-  const [channelLink, setChannelLink] = useState<string>(settings.channelLink ?? '');
-  const [isSavingSettings, setIsSavingSettings] = useState(false);
-
-  // Add / Edit Announcement Form State
-  const [isAddingAnnouncement, setIsAddingAnnouncement] = useState(false);
-  const [editingAnnouncement, setEditingAnnouncement] = useState<TelegramPromoAnnouncement | null>(null);
-  const [announcementMessage, setAnnouncementMessage] = useState('');
-  const [announcementOrder, setAnnouncementOrder] = useState<number>(1);
-  const [announcementActive, setAnnouncementActive] = useState<boolean>(true);
-  const [isSavingAnnouncement, setIsSavingAnnouncement] = useState(false);
-  const [deletingAnnouncementId, setDeletingAnnouncementId] = useState<string | null>(null);
-
-  // Sync local state when Firestore updates arrive
-  useEffect(() => {
-    setPromotionEnabled(Boolean(settings.promotionEnabled));
-    setChannelName(settings.channelName ?? '');
-    setChannelLink(settings.channelLink ?? '');
-  }, [settings.promotionEnabled, settings.channelName, settings.channelLink]);
-
-  const sortedAnnouncements = useMemo(() => {
-    return [...(settings.announcements || [])].sort(
-      (a, b) => (a.displayOrder || 1) - (b.displayOrder || 1)
-    );
-  }, [settings.announcements]);
-
-  const activeCount = useMemo(
-    () => sortedAnnouncements.filter((a) => a.isActive).length,
-    [sortedAnnouncements]
-  );
-
-  // Toggle Master Promotion ON/OFF
-  const handleToggleMasterPromotion = async () => {
-    const nextState = !promotionEnabled;
-    setPromotionEnabled(nextState);
-    try {
-      await toggleTelegramPromotionMasterStatus(nextState);
-      onShowToast(
-        'success',
-        `Telegram Promotion Status turned ${nextState ? 'ON' : 'OFF'} and synced to Firestore.`
-      );
-    } catch (err) {
-      setPromotionEnabled(!nextState);
-      onShowToast('error', formatUserFacingError(err));
-    }
-  };
-
-  // Save Channel Settings (Name, Link, Master Status)
-  const handleSaveChannelSettings = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setIsSavingSettings(true);
-    try {
-      await saveTelegramPromoSettings({
-        promotionEnabled,
-        channelName: channelName.trim(),
-        channelLink: channelLink.trim(),
-        announcements: sortedAnnouncements
-      });
-      onShowToast('success', 'Telegram Channel Settings & Announcements saved to Firestore!');
-    } catch (err) {
-      onShowToast('error', formatUserFacingError(err));
-    } finally {
-      setIsSavingSettings(false);
-    }
-  };
-
-  const openAddAnnouncementForm = () => {
-    const nextOrder =
-      sortedAnnouncements.reduce((max, a) => Math.max(max, Number(a.displayOrder) || 0), 0) + 1;
-    setEditingAnnouncement(null);
-    setAnnouncementMessage('');
-    setAnnouncementOrder(nextOrder);
-    setAnnouncementActive(true);
-    setIsAddingAnnouncement(true);
-  };
-
-  const openEditAnnouncementForm = (ann: TelegramPromoAnnouncement) => {
-    setEditingAnnouncement(ann);
-    setAnnouncementMessage(ann.message ?? '');
-    setAnnouncementOrder(ann.displayOrder || 1);
-    setAnnouncementActive(Boolean(ann.isActive));
-    setIsAddingAnnouncement(true);
-  };
-
-  const handleSaveAnnouncement = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!announcementMessage.trim()) {
-      onShowToast('error', 'Please enter an announcement message.');
-      return;
-    }
-
-    setIsSavingAnnouncement(true);
-    try {
-      if (editingAnnouncement) {
-        await updateTelegramPromoAnnouncement(editingAnnouncement.id, {
-          message: announcementMessage.trim(),
-          displayOrder: Math.max(1, Number(announcementOrder) || 1),
-          isActive: announcementActive
-        });
-        onShowToast('success', 'Announcement updated in Firestore.');
-      } else {
-        await addTelegramPromoAnnouncement({
-          message: announcementMessage.trim(),
-          displayOrder: Math.max(1, Number(announcementOrder) || 1),
-          isActive: announcementActive
-        });
-        onShowToast('success', 'New promo code announcement added to Firestore.');
-      }
-      setIsAddingAnnouncement(false);
-      setEditingAnnouncement(null);
-      setAnnouncementMessage('');
-    } catch (err) {
-      onShowToast('error', formatUserFacingError(err));
-    } finally {
-      setIsSavingAnnouncement(false);
-    }
-  };
-
-  const handleToggleAnnouncementActive = async (ann: TelegramPromoAnnouncement) => {
-    try {
-      await toggleTelegramPromoAnnouncementStatus(ann.id, !ann.isActive);
-      onShowToast(
-        'success',
-        `Announcement #${ann.displayOrder} ${!ann.isActive ? 'enabled' : 'disabled'}.`
-      );
-    } catch (err) {
-      onShowToast('error', formatUserFacingError(err));
-    }
-  };
-
-  const handleChangeAnnouncementOrder = async (ann: TelegramPromoAnnouncement, newOrder: number) => {
-    const safeOrder = Math.max(1, Number(newOrder) || 1);
-    try {
-      await updateTelegramPromoAnnouncement(ann.id, { displayOrder: safeOrder });
-      onShowToast('success', `Updated display order to #${safeOrder}.`);
-    } catch (err) {
-      onShowToast('error', formatUserFacingError(err));
-    }
-  };
-
-  const handleMoveAnnouncement = async (index: number, direction: 'up' | 'down') => {
-    const targetIdx = direction === 'up' ? index - 1 : index + 1;
-    if (targetIdx < 0 || targetIdx >= sortedAnnouncements.length) return;
-
-    const reordered = [...sortedAnnouncements];
-    const temp = reordered[index];
-    reordered[index] = reordered[targetIdx];
-    reordered[targetIdx] = temp;
-
-    const nowIso = new Date().toISOString();
-    const normalizedOrders = reordered.map((item, idx) => ({
-      ...item,
-      displayOrder: idx + 1,
-      order: idx + 1,
-      updatedAt: item.id === temp.id ? nowIso : item.updatedAt
-    }));
-
-    try {
-      await saveTelegramPromoSettings({
-        promotionEnabled,
-        channelName: channelName.trim(),
-        channelLink: channelLink.trim(),
-        announcements: normalizedOrders
-      });
-      onShowToast('success', 'Announcement display order updated.');
-    } catch (err) {
-      onShowToast('error', formatUserFacingError(err));
-    }
-  };
-
-  const handleConfirmDeleteAnnouncement = async (announcementId: string) => {
-    try {
-      await deleteTelegramPromoAnnouncement(announcementId);
-      setDeletingAnnouncementId(null);
-      onShowToast('success', 'Announcement deleted from Firestore.');
-    } catch (err) {
-      onShowToast('error', formatUserFacingError(err));
-    }
-  };
-
-  // Live preview object combining current unsaved inputs with live announcements
-  const livePreviewSettings: TelegramPromoSettings = useMemo(
-    () => ({
-      ...settings,
-      promotionEnabled,
-      isActive: promotionEnabled,
-      active: promotionEnabled,
-      enabled: promotionEnabled,
-      channelName,
-      telegramChannelName: channelName,
-      channelLink,
-      telegramChannelLink: channelLink,
-      telegramUrl: channelLink
-    }),
-    [settings, promotionEnabled, channelName, channelLink]
-  );
-
-  return (
-    <div className="rounded-3xl bg-gradient-to-br from-[#081529] via-[#0b182e] to-[#0c101a] border border-sky-500/35 p-5 sm:p-6 space-y-6 shadow-[0_0_35px_rgba(14,165,233,0.12)]">
-      {/* Header Row with Master Promotion ON/OFF Switch */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-sky-500/20">
-        <div className="flex items-start gap-3.5">
-          <div className="p-3 rounded-2xl bg-sky-500/20 border border-sky-400/40 text-sky-400 shadow-[0_0_20px_rgba(56,189,248,0.2)] shrink-0">
-            <Send className="w-6 h-6" />
-          </div>
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-base sm:text-lg font-black text-white tracking-wide">
-                Telegram Channel Settings &amp; Promo Announcements
-              </h2>
-              <span
-                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold border ${
-                  promotionEnabled
-                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                    : 'bg-slate-800 text-slate-400 border-slate-700'
-                }`}
-              >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    promotionEnabled ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'
-                  }`}
-                />
-                <span>{promotionEnabled ? 'PROMOTION ON' : 'PROMOTION OFF'}</span>
-              </span>
-            </div>
-            <p className="text-xs text-slate-400 mt-1">
-              Configure your official Telegram channel and manage unlimited real-time promo code announcements displayed inside the User App&apos;s Redeem Promo Code screen
-            </p>
-          </div>
-        </div>
-
-        {/* Master ON / OFF Switch Card */}
-        <div className="flex flex-wrap items-center gap-3 bg-[#061121]/90 border border-sky-500/30 px-4 py-2.5 rounded-2xl">
-          <div>
-            <div className="text-xs font-extrabold text-white">Promotion Status</div>
-            <div className="text-[10px] text-sky-300/80">
-              {promotionEnabled ? 'Visible in Redeem Promo Dialog' : 'Hidden from User App'}
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={handleToggleMasterPromotion}
-            aria-label="Toggle Promotion Status"
-            className={`w-14 h-7 flex items-center rounded-full p-1 transition-colors cursor-pointer shrink-0 ${
-              promotionEnabled
-                ? 'bg-gradient-to-r from-sky-500 to-emerald-500 justify-end shadow-[0_0_15px_rgba(14,165,233,0.4)]'
-                : 'bg-slate-700 justify-start'
-            }`}
-          >
-            <div className="w-5 h-5 bg-white rounded-full shadow-md" />
-          </button>
-        </div>
-      </div>
-
-      {/* Main Grid: Left = Channel Settings & Multiple Announcements, Right = Live User App Redeem Dialog Preview */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        {/* LEFT COLUMN (7 cols): Channel Inputs + Announcements Management */}
-        <div className="xl:col-span-7 space-y-5">
-          {/* 1. Telegram Channel Name & Link Form */}
-          <form
-            onSubmit={handleSaveChannelSettings}
-            className="p-4 sm:p-5 rounded-2xl bg-[#071224]/90 border border-sky-500/25 space-y-4"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-extrabold text-sky-300 uppercase tracking-wider flex items-center gap-2">
-                <Send className="w-3.5 h-3.5 text-sky-400" />
-                <span>Telegram Channel Configuration</span>
-              </h3>
-              {settings.updatedAt && (
-                <span className="text-[10px] text-slate-500 font-mono">
-                  Synced: {new Date(settings.updatedAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
-                </span>
-              )}
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-[11px] font-bold text-slate-300 uppercase tracking-wider mb-1.5">
-                  Telegram Channel Name
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. Moin Battle Official Telegram"
-                  value={channelName}
-                  onChange={(e) => setChannelName(e.target.value)}
-                  className="w-full px-3.5 py-2.5 bg-[#050d1a] border border-sky-500/30 rounded-xl text-xs font-bold text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-bold text-slate-300 uppercase tracking-wider mb-1.5">
-                  Telegram Channel Link
-                </label>
-                <input
-                  type="url"
-                  placeholder="https://t.me/ your_channel"
-                  value={channelLink}
-                  onChange={(e) => setChannelLink(e.target.value)}
-                  className="w-full px-3.5 py-2.5 bg-[#050d1a] border border-sky-500/30 rounded-xl text-xs font-mono text-sky-300 placeholder-slate-500 focus:outline-none focus:border-sky-400"
-                />
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-sky-500/15">
-              <div className="text-[11px] text-slate-400">
-                Real-time Firestore sync to <span className="font-mono text-sky-300">appSettings/telegramPromo</span> &amp;{' '}
-                <span className="font-mono text-sky-300">promoAnnouncements</span>
-              </div>
-
-              <button
-                type="submit"
-                disabled={isSavingSettings}
-                className="px-5 py-2 bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 text-white font-extrabold text-xs rounded-xl shadow-[0_0_20px_rgba(14,165,233,0.35)] flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-50"
-              >
-                <Save className="w-3.5 h-3.5" />
-                <span>{isSavingSettings ? 'Saving to Firestore...' : 'Save Telegram Settings'}</span>
-              </button>
-            </div>
-          </form>
-
-          {/* 2. Multiple Promo Code Announcements Manager */}
-          <div className="p-4 sm:p-5 rounded-2xl bg-[#071224]/90 border border-sky-500/25 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h3 className="text-xs font-extrabold text-sky-300 uppercase tracking-wider flex items-center gap-2">
-                  <Megaphone className="w-4 h-4 text-sky-400" />
-                  <span>Multiple Promo Code Announcements</span>
-                </h3>
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  Total: <strong className="text-white">{sortedAnnouncements.length}</strong> • Active:{' '}
-                  <strong className="text-emerald-400">{activeCount}</strong> • Inactive:{' '}
-                  <strong className="text-slate-400">{sortedAnnouncements.length - activeCount}</strong>
-                </p>
-              </div>
-
-              <button
-                type="button"
-                onClick={openAddAnnouncementForm}
-                className="px-4 py-2 bg-sky-500 hover:bg-sky-400 text-black font-extrabold text-xs rounded-xl shadow-[0_0_15px_rgba(56,189,248,0.35)] flex items-center gap-1.5 transition-all cursor-pointer shrink-0"
-              >
-                <Plus className="w-4 h-4" />
-                <span>Add Announcement</span>
-              </button>
-            </div>
-
-            {/* Add / Edit Announcement Form Box */}
-            {isAddingAnnouncement && (
-              <form
-                onSubmit={handleSaveAnnouncement}
-                className="p-4 rounded-2xl bg-[#050d1a] border border-sky-400/40 space-y-3.5 shadow-xl"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-black text-sky-300">
-                    {editingAnnouncement
-                      ? `Edit Announcement (${editingAnnouncement.id})`
-                      : 'Create New Promo Code Announcement'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsAddingAnnouncement(false);
-                      setEditingAnnouncement(null);
-                    }}
-                    className="p-1 text-slate-400 hover:text-white rounded-lg cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-300 uppercase tracking-wider mb-1">
-                    Announcement Message <span className="text-red-400">*</span>
-                  </label>
-                  <textarea
-                    rows={2}
-                    required
-                    placeholder="Enter promo code announcement message..."
-                    value={announcementMessage}
-                    onChange={(e) => setAnnouncementMessage(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#091526] border border-sky-500/30 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
-                  />
-                </div>
-
-                {/* Quick Sample Templates */}
-                <div className="space-y-1.5">
-                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
-                    Quick Sample Templates (Click to fill):
-                  </span>
-                  <div className="flex flex-wrap gap-1.5">
-                    {SAMPLE_ANNOUNCEMENT_TEMPLATES.map((sample, idx) => (
-                      <button
-                        key={idx}
-                        type="button"
-                        onClick={() => setAnnouncementMessage(sample)}
-                        className="text-left text-[10px] px-2.5 py-1 rounded-lg bg-sky-950/60 hover:bg-sky-900/70 text-sky-200 border border-sky-500/30 transition-colors cursor-pointer truncate max-w-full"
-                      >
-                        {sample}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-300 uppercase tracking-wider mb-1">
-                      Display Order
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      required
-                      value={announcementOrder}
-                      onChange={(e) => setAnnouncementOrder(Math.max(1, Number(e.target.value) || 1))}
-                      className="w-full px-3 py-2 bg-[#091526] border border-sky-500/30 rounded-xl text-xs font-mono font-bold text-white focus:outline-none focus:border-sky-400"
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between p-2.5 rounded-xl bg-[#091526] border border-sky-500/20">
-                    <div>
-                      <span className="text-xs font-bold text-white block">Announcement Status</span>
-                      <span className="text-[10px] text-slate-400">
-                        {announcementActive ? 'Active (Shown to users)' : 'Inactive (Hidden)'}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setAnnouncementActive(!announcementActive)}
-                      className={`w-12 h-6 flex items-center rounded-full p-1 transition-colors cursor-pointer ${
-                        announcementActive ? 'bg-emerald-500 justify-end' : 'bg-slate-700 justify-start'
-                      }`}
-                    >
-                      <div className="w-4 h-4 bg-white rounded-full shadow" />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsAddingAnnouncement(false);
-                      setEditingAnnouncement(null);
-                    }}
-                    className="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs rounded-xl cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={isSavingAnnouncement}
-                    className="px-4 py-1.5 bg-sky-500 hover:bg-sky-400 text-black font-extrabold text-xs rounded-xl shadow-[0_0_15px_rgba(56,189,248,0.3)] cursor-pointer disabled:opacity-50"
-                  >
-                    {isSavingAnnouncement
-                      ? 'Saving...'
-                      : editingAnnouncement
-                      ? 'Update Announcement'
-                      : 'Save Announcement'}
-                  </button>
-                </div>
-              </form>
-            )}
-
-            {/* Announcements List */}
-            {sortedAnnouncements.length === 0 ? (
-              <div className="p-8 rounded-2xl bg-[#050d1a]/70 border border-dashed border-sky-500/25 text-center space-y-2">
-                <Megaphone className="w-8 h-8 text-sky-400/50 mx-auto" />
-                <div className="text-xs font-bold text-slate-300">
-                  No Promo Code Announcements Created Yet
-                </div>
-                <p className="text-[11px] text-slate-500 max-w-md mx-auto">
-                  Click &ldquo;+ Add Announcement&rdquo; above to add unlimited promo code announcements that sync in real time to the User App Redeem Promo Code screen.
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-2.5">
-                {sortedAnnouncements.map((ann, idx) => (
-                  <div
-                    key={ann.id}
-                    className={`p-3.5 rounded-2xl border transition-all ${
-                      ann.isActive
-                        ? 'bg-[#051020] border-sky-500/35 shadow-[0_0_15px_rgba(14,165,233,0.08)]'
-                        : 'bg-[#060b14]/70 border-slate-800 opacity-75'
-                    }`}
-                  >
-                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                      <div className="flex items-start gap-3 flex-1 min-w-0">
-                        {/* Order Badge & Up/Down Reorder Controls */}
-                        <div className="flex flex-col items-center gap-1 shrink-0">
-                          <span className="px-2 py-0.5 rounded-lg bg-sky-500/20 border border-sky-400/30 text-[11px] font-mono font-black text-sky-300">
-                            #{ann.displayOrder}
-                          </span>
-                          <div className="flex items-center gap-0.5">
-                            <button
-                              type="button"
-                              disabled={idx === 0}
-                              onClick={() => handleMoveAnnouncement(idx, 'up')}
-                              title="Move Up"
-                              className="p-1 text-slate-400 hover:text-sky-300 disabled:opacity-30 cursor-pointer"
-                            >
-                              <ArrowUp className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={idx === sortedAnnouncements.length - 1}
-                              onClick={() => handleMoveAnnouncement(idx, 'down')}
-                              title="Move Down"
-                              className="p-1 text-slate-400 hover:text-sky-300 disabled:opacity-30 cursor-pointer"
-                            >
-                              <ArrowDown className="w-3 h-3" />
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* Message & Metadata */}
-                        <div className="flex-1 min-w-0 space-y-1.5">
-                          <p className="text-xs font-semibold text-white leading-relaxed break-words">
-                            {ann.message}
-                          </p>
-
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-400 font-mono">
-                            <span>ID: {ann.id}</span>
-                            <span>
-                              Created:{' '}
-                              {new Date(ann.createdAt).toLocaleString('en-IN', {
-                                day: '2-digit',
-                                month: 'short',
-                                hour: '2-digit',
-                                minute: '2-digit'
-                              })}
-                            </span>
-                            <span>
-                              Updated:{' '}
-                              {new Date(ann.updatedAt).toLocaleString('en-IN', {
-                                day: '2-digit',
-                                month: 'short',
-                                hour: '2-digit',
-                                minute: '2-digit'
-                              })}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Controls: Order Input, Active Switch, Edit, Delete */}
-                      <div className="flex items-center justify-end gap-2 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-800/80">
-                        {/* Direct Order Input */}
-                        <div className="flex items-center gap-1" title="Display Order">
-                          <span className="text-[10px] text-slate-500">Order:</span>
-                          <input
-                            type="number"
-                            min={1}
-                            value={ann.displayOrder ?? 1}
-                            onChange={(e) =>
-                              handleChangeAnnouncementOrder(ann, Math.max(1, Number(e.target.value) || 1))
-                            }
-                            className="w-12 px-1.5 py-1 bg-[#091526] border border-slate-700 rounded-lg text-[11px] font-mono font-bold text-center text-sky-300 focus:outline-none focus:border-sky-400"
-                          />
-                        </div>
-
-                        {/* Individual ON/OFF Switch */}
-                        <button
-                          type="button"
-                          onClick={() => handleToggleAnnouncementActive(ann)}
-                          title={ann.isActive ? 'Active (Click to disable)' : 'Inactive (Click to enable)'}
-                          className={`px-2.5 py-1 rounded-xl text-[10px] font-extrabold border flex items-center gap-1.5 cursor-pointer transition-all ${
-                            ann.isActive
-                              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                              : 'bg-slate-800 text-slate-400 border-slate-700'
-                          }`}
-                        >
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full ${
-                              ann.isActive ? 'bg-emerald-400' : 'bg-slate-500'
-                            }`}
-                          />
-                          <span>{ann.isActive ? 'ON' : 'OFF'}</span>
-                        </button>
-
-                        {/* Edit Button */}
-                        <button
-                          type="button"
-                          onClick={() => openEditAnnouncementForm(ann)}
-                          title="Edit Announcement"
-                          className="p-1.5 text-slate-400 hover:text-sky-300 hover:bg-sky-500/15 rounded-lg transition-colors cursor-pointer"
-                        >
-                          <Edit3 className="w-4 h-4" />
-                        </button>
-
-                        {/* Delete Button */}
-                        {deletingAnnouncementId === ann.id ? (
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => handleConfirmDeleteAnnouncement(ann.id)}
-                              className="px-2 py-1 bg-red-600 hover:bg-red-500 text-white text-[10px] font-bold rounded-lg cursor-pointer"
-                            >
-                              Confirm
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setDeletingAnnouncementId(null)}
-                              className="px-1.5 py-1 bg-slate-800 text-slate-300 text-[10px] rounded-lg cursor-pointer"
-                            >
-                              No
-                            </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setDeletingAnnouncementId(ann.id)}
-                            title="Delete Announcement"
-                            className="p-1.5 text-slate-500 hover:text-red-400 hover:bg-red-500/15 rounded-lg transition-colors cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* RIGHT COLUMN (5 cols): User App – Redeem Promo Code Dialog Live View */}
-        <div className="xl:col-span-5">
-          <div className="p-4 sm:p-5 rounded-2xl bg-[#060e1c] border border-sky-500/30 space-y-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Smartphone className="w-4 h-4 text-sky-400" />
-                <h3 className="text-xs font-extrabold text-white uppercase tracking-wider">
-                  User App – Redeem Promo Code Dialog
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={onOpenRedeemDialog}
-                className="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-400/30 text-[10px] font-bold cursor-pointer flex items-center gap-1"
-              >
-                <Play className="w-3 h-3" />
-                <span>Open Interactive Dialog</span>
-              </button>
-            </div>
-
-            {/* Simulated Mobile User App Redeem Promo Code Dialog */}
-            <div className="rounded-3xl bg-[#0b1220] border border-slate-800 p-4 sm:p-5 space-y-4 shadow-2xl">
-              <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-                <div className="flex items-center gap-2.5">
-                  <div className="p-2 rounded-xl bg-purple-500/20 border border-purple-500/30 text-purple-400">
-                    <Ticket className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <div className="text-sm font-black text-white">Redeem Promo Code</div>
-                    <div className="text-[10px] text-slate-400">
-                      Enter your Moin Battle voucher code to claim instant bonus
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Telegram Promotion Section inside User App Redeem Promo Code Dialog */}
-              {livePreviewSettings.promotionEnabled &&
-              (livePreviewSettings.channelName.trim() ||
-                livePreviewSettings.channelLink.trim() ||
-                activeCount > 0) ? (
-                <UserAppTelegramPromoCard telegramSettings={livePreviewSettings} />
-              ) : (
-                <div className="p-3 rounded-xl bg-slate-900/70 border border-dashed border-slate-800 text-[11px] text-slate-500 text-center">
-                  {!livePreviewSettings.promotionEnabled
-                    ? 'Telegram promotion section is currently hidden in User App (Promotion Status is OFF).'
-                    : 'Add a Telegram channel name/link or active announcement to display the Telegram promotion card.'}
-                </div>
-              )}
-
-              {/* Promo Code Input Preview */}
-              <div className="space-y-3 pt-1">
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
-                    Enter Promo Code
-                  </label>
-                  <div className="w-full px-3.5 py-2.5 bg-[#070b14] border border-slate-700 rounded-xl text-xs font-mono font-bold text-slate-400 flex items-center justify-between">
-                    <span>MOIN-XXXX</span>
-                    <span className="text-[10px] text-purple-400">UPPERCASE</span>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={onOpenRedeemDialog}
-                  className="w-full py-2.5 bg-gradient-to-r from-emerald-500 to-teal-400 hover:from-emerald-400 hover:to-teal-300 text-black font-black text-xs rounded-xl shadow-[0_0_20px_rgba(16,185,129,0.25)] transition-all cursor-pointer"
-                >
-                  Redeem Promo Code Now
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-};
-
-// =========================================================================
 // SUBCOMPONENT: USER APP REDEEM PROMO CODE & TEST REDEMPTION MODAL
 // =========================================================================
 interface TestRedemptionModalProps {
   users: UserProfile[];
   promoCodes: PromoCode[];
-  telegramSettings: TelegramPromoSettings;
   onClose: () => void;
   onSuccess: (res: { message: string }) => void;
 }
@@ -2890,7 +1946,6 @@ interface TestRedemptionModalProps {
 const TestRedemptionModal: React.FC<TestRedemptionModalProps> = ({
   users,
   promoCodes,
-  telegramSettings,
   onClose,
   onSuccess
 }) => {
@@ -3065,7 +2120,7 @@ const TestRedemptionModal: React.FC<TestRedemptionModalProps> = ({
             <div>
               <h3 className="text-base font-black text-white">Redeem Promo Code</h3>
               <p className="text-xs text-slate-400">
-                User App Redeem Promo Code dialog with live Telegram promotion &amp; atomic wallet credit
+                User App Redeem Promo Code dialog with atomic wallet credit
               </p>
             </div>
           </div>
@@ -3076,9 +2131,6 @@ const TestRedemptionModal: React.FC<TestRedemptionModalProps> = ({
             <X className="w-5 h-5" />
           </button>
         </div>
-
-        {/* Telegram Promotion Section inside Redeem Promo Code Dialog */}
-        <UserAppTelegramPromoCard telegramSettings={telegramSettings} />
 
         {resultMsg && (
           <div

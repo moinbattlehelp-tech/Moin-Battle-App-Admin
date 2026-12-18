@@ -29,7 +29,7 @@ import {
   getTournamentModeTab,
   isBooyahPrizeMatch,
   getWinnerTeamSize,
-  calculatePerWinnerPrize,
+  getBooyahPayoutBreakdown,
   formatDisplayName,
   getAllowedTournamentModes,
   ALL_TOURNAMENT_MODES,
@@ -152,15 +152,10 @@ export const PrizeManagement: React.FC<PrizeManagementProps> = ({
   }, [tournaments, selectedTournId]);
 
   const isBooyahMatch = useMemo(() => isBooyahPrizeMatch(currentTournament), [currentTournament]);
-  const winnerTeamSize = useMemo(() => getWinnerTeamSize(currentTournament), [currentTournament]);
-  const booyahPoolValue = useMemo(
-    () => (currentTournament ? (currentTournament.booyahPrize || currentTournament.prizePool || 0) : 0),
-    [currentTournament]
-  );
-  const perWinnerShare = useMemo(
-    () => calculatePerWinnerPrize(booyahPoolValue, winnerTeamSize),
-    [booyahPoolValue, winnerTeamSize]
-  );
+  const booyahBreakdown = useMemo(() => getBooyahPayoutBreakdown(currentTournament), [currentTournament]);
+  const winnerTeamSize = booyahBreakdown.winnerCount;
+  const booyahPoolValue = booyahBreakdown.totalPayout;
+  const perWinnerShare = booyahBreakdown.perWinner;
 
   // Quick Status change (e.g. Set Live or Set Completed)
   const handleQuickStatusChange = async (newStatus: 'Live' | 'Completed' | 'Upcoming') => {

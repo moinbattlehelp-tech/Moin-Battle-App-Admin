@@ -459,14 +459,14 @@ export const PrivacyManagement: React.FC<PrivacyManagementProps> = ({ users, onR
     }
   };
 
-  const handleDeletionTwoStepReAuth = () => {
+  const handleDeletionTwoStepReAuth = async () => {
     setDeletionModalError(null);
     const entered = deletionTwoStepInput.trim();
     if (!entered) {
       setDeletionModalError('Enter your 2-Step Verification Code.');
       return;
     }
-    const ok = verifyTwoStepCode(entered);
+    const ok = await verifyTwoStepCode(entered);
     if (ok) {
       setDeletionReAuthMethod('2step');
       setDeletionVerifiedTwoStepCode(entered);

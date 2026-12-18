@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { AdminAuthProvider, useAdminAuth } from './context/AdminAuthContext';
+import { buildAdminApiHeaders } from './services/adminSessionClient';
 import { AdminLoginPage } from './components/auth/AdminLoginPage';
 import { AdminSidebar, AdminTab } from './components/layout/AdminSidebar';
 import { AdminHeader } from './components/layout/AdminHeader';
@@ -501,7 +502,8 @@ const AdminPanelApp: React.FC = () => {
       try {
         const token = await currentUser.getIdToken();
         const resp = await fetch('/api/admin/match-alerts', {
-          headers: { Authorization: `Bearer ${token}` }
+          credentials: 'include',
+          headers: buildAdminApiHeaders(token)
         });
         if (!resp.ok || cancelledAlerts) return;
         const json = await resp.json();
@@ -519,14 +521,15 @@ const AdminPanelApp: React.FC = () => {
     void syncServerMatchAlerts();
     const matchAlertPoll = setInterval(() => {
       void syncServerMatchAlerts();
-    }, 30_000);
+    }, 120_000);
 
     // Load Firebase Auth UIDs once for evidence-based User Audit verification
     (async () => {
       try {
         const token = await currentUser.getIdToken();
         const resp = await fetch('/api/admin/users-activity', {
-          headers: { Authorization: `Bearer ${token}` }
+          credentials: 'include',
+          headers: buildAdminApiHeaders(token)
         });
         if (!resp.ok || cancelledAlerts) return;
         const json = await resp.json();

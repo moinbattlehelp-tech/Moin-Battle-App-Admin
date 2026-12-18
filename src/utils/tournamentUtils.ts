@@ -119,6 +119,94 @@ export function calculatePerWinnerPrize(totalPrize: number, winnerCount: number)
   return Math.round((safePrize / safeCount) * 100) / 100;
 }
 
+export interface CsBooyahMetrics {
+  autoPrizePool: number;
+  effectivePrizePool: number;
+  winnerCount: number;
+  grossPerWinner: number;
+  chargePerUser: number;
+  totalCharge: number;
+  netWinnerPool: number;
+  booyahPrizePerWinner: number;
+}
+
+/**
+ * Calculator for CS & Lone Wolf matches:
+ * - Auto Prize Pool = Entry Fee × Total Slots (editable via customPrizePool)
+ * - Winning team size = Total Slots / 2 (e.g. 8 slots -> 4 winners, 4 -> 2, 2 -> 1)
+ * - Gross per winner = Effective Prize Pool / Winners (e.g. 400 / 4 = 100)
+ * - Total Admin Charge = Charge Per User × Total Slots (e.g. 10 × 8 = 80)
+ * - Net Winner Pool = max(0, Effective Prize Pool - Total Charge) (e.g. 400 - 80 = 320)
+ * - Booyah Prize (per winner) = Net Winner Pool / Winners (e.g. 320 / 4 = 80)
+ */
+export function calculateCsBooyahMetrics(params: {
+  entryFee: number;
+  totalSlots: number;
+  winnerCount?: number;
+  chargePerUser: number;
+  customPrizePool?: number;
+}): CsBooyahMetrics {
+  const safeEntryFee = Math.max(0, Number(params.entryFee) || 0);
+  const safeSlots = Math.max(0, Number(params.totalSlots) || 0);
+  const derivedWinners =
+    params.winnerCount !== undefined && params.winnerCount > 0
+      ? Math.max(1, Math.floor(params.winnerCount))
+      : safeSlots >= 2
+      ? Math.max(1, Math.floor(safeSlots / 2))
+      : 1;
+  const safeCharge = Math.max(0, Number(params.chargePerUser) || 0);
+  const autoPrizePool = Math.round(safeEntryFee * safeSlots * 100) / 100;
+  const effectivePrizePool =
+    params.customPrizePool !== undefined
+      ? Math.max(0, Number(params.customPrizePool) || 0)
+      : autoPrizePool;
+  const grossPerWinner = Math.round((effectivePrizePool / derivedWinners) * 100) / 100;
+  const totalCharge = Math.round(safeCharge * safeSlots * 100) / 100;
+  const netWinnerPool = Math.max(0, Math.round((effectivePrizePool - totalCharge) * 100) / 100);
+  const booyahPrizePerWinner = Math.round((netWinnerPool / derivedWinners) * 100) / 100;
+
+  return {
+    autoPrizePool,
+    effectivePrizePool,
+    winnerCount: derivedWinners,
+    grossPerWinner,
+    chargePerUser: safeCharge,
+    totalCharge,
+    netWinnerPool,
+    booyahPrizePerWinner
+  };
+}
+
+/**
+ * Resolves per-winner Booyah prize and total winning-team payout for both:
+ * - New CS/Lone Wolf matches (`booyahPrizeMode === 'per_winner'`), where `booyahPrize` is per-winner (e.g. ₹80)
+ * - Legacy CS/Lone Wolf matches (no `booyahPrizeMode`), where `booyahPrize` stored total team prize
+ */
+export function getBooyahPayoutBreakdown(t: Partial<Tournament> | null | undefined): {
+  winnerCount: number;
+  prizePool: number;
+  perWinner: number;
+  totalPayout: number;
+  isPerWinnerStored: boolean;
+} {
+  if (!t) {
+    return { winnerCount: 1, prizePool: 0, perWinner: 0, totalPayout: 0, isPerWinnerStored: false };
+  }
+  const winnerCount = getWinnerTeamSize(t);
+  const prizePool = Math.max(0, Number(t.prizePool) || 0);
+  const rawBooyah = Math.max(0, Number(t.booyahPrize) || 0);
+
+  if (t.booyahPrizeMode === 'per_winner') {
+    const perWinner = rawBooyah;
+    const totalPayout = Math.round(perWinner * winnerCount * 100) / 100;
+    return { winnerCount, prizePool, perWinner, totalPayout, isPerWinnerStored: true };
+  }
+
+  const totalPayout = rawBooyah || prizePool;
+  const perWinner = calculatePerWinnerPrize(totalPayout, winnerCount);
+  return { winnerCount, prizePool, perWinner, totalPayout, isPerWinnerStored: false };
+}
+
 /**
  * Replaces legacy "Clash Squad" strings with "CS" for clean display in UI.
  */

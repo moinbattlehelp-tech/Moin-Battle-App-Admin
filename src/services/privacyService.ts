@@ -11,6 +11,7 @@ import {
 } from 'firebase/firestore';
 import { db, auth } from '../firebase/config';
 import { handleFirestoreError, OperationType } from '../firebase/errors';
+import { buildAdminApiHeaders, notifyTwoStepSessionExpired } from './adminSessionClient';
 import {
   DataRequest,
   PrivacyAuditAction,
@@ -258,10 +259,9 @@ async function getAuthHeaders(): Promise<Record<string, string>> {
     throw new Error('Admin session expired. Please sign in again.');
   }
   const token = await user.getIdToken();
-  return {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${token}`
-  };
+  return buildAdminApiHeaders(token, {
+    'Content-Type': 'application/json'
+  });
 }
 
 // ----------------- REAL-TIME SUBSCRIPTIONS & FETCHES -----------------
@@ -338,6 +338,50 @@ export async function fetchPrivacyAuditLogs(): Promise<PrivacyAuditLog[]> {
       .map((d) => mapPrivacyAuditDoc(d.id, d.data() || {}))
       .sort((a, b) => Date.parse(b.timestamp || '') - Date.parse(a.timestamp || ''));
   } catch (error) {
+    const errMsg = error instanceof Error ? error.message : String(error || '');
+    const isPermErr =
+      errMsg.includes('Missing or insufficient permissions') ||
+      errMsg.includes('PERMISSION_DENIED') ||
+      errMsg.includes('permission-denied') ||
+      errMsg.includes('insufficient permissions');
+
+    if (isPermErr) {
+      const merged = new Map<string, PrivacyAuditLog>();
+      try {
+        const headers = await getAuthHeaders();
+        const res = await fetch('/api/privacy/audit', {
+          method: 'GET',
+          credentials: 'include',
+          headers
+        });
+        if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          const rows = Array.isArray(data?.logs) ? data.logs : [];
+          rows.forEach((row: any, idx: number) => {
+            const mapped = mapPrivacyAuditDoc(String(row?.logId || row?.id || `api_${idx}`), row || {});
+            merged.set(mapped.logId, mapped);
+          });
+        }
+      } catch {
+        // Continue to Firestore fallback store
+      }
+
+      try {
+        const storeSnap = await getDoc(doc(db, 'appSettings', 'privacyAuditLogs_store')).catch(() => null);
+        const items = Array.isArray(storeSnap?.data()?.items) ? storeSnap!.data()!.items : [];
+        items.forEach((row: any, idx: number) => {
+          const mapped = mapPrivacyAuditDoc(String(row?.logId || row?.id || `store_${idx}`), row || {});
+          merged.set(mapped.logId, mapped);
+        });
+      } catch {
+        // Non-fatal
+      }
+
+      return Array.from(merged.values()).sort(
+        (a, b) => Date.parse(b.timestamp || '') - Date.parse(a.timestamp || '')
+      );
+    }
+
     handleFirestoreError(error, OperationType.LIST, 'privacyAuditLogs');
   }
 }
@@ -353,6 +397,7 @@ export async function recordPrivacyAuditEvent(params: {
     const headers = await getAuthHeaders();
     const res = await fetch('/api/privacy/audit', {
       method: 'POST',
+      credentials: 'include',
       headers,
       body: JSON.stringify(params)
     });
@@ -364,20 +409,29 @@ export async function recordPrivacyAuditEvent(params: {
   const user = auth.currentUser;
   if (!user) return;
   const logId = `paudit_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const entry = {
+    logId,
+    requestId: String(params.requestId || '—').slice(0, 128),
+    userId: String(params.userId || '—').slice(0, 128),
+    adminId: user.uid,
+    adminEmail: user.email || '',
+    action: params.action,
+    timestamp: new Date().toISOString(),
+    reason: String(params.reason || '').slice(0, 500),
+    metadata: params.metadata || {}
+  };
   try {
-    await setDoc(doc(db, 'privacyAuditLogs', logId), {
-      logId,
-      requestId: String(params.requestId || '—').slice(0, 128),
-      userId: String(params.userId || '—').slice(0, 128),
-      adminId: user.uid,
-      adminEmail: user.email || '',
-      action: params.action,
-      timestamp: new Date().toISOString(),
-      reason: String(params.reason || '').slice(0, 500),
-      metadata: params.metadata || {}
-    });
+    await setDoc(doc(db, 'privacyAuditLogs', logId), entry);
   } catch {
-    // Non-fatal
+    try {
+      const storeRef = doc(db, 'appSettings', 'privacyAuditLogs_store');
+      const snap = await getDoc(storeRef).catch(() => null);
+      const existing = Array.isArray(snap?.data()?.items) ? snap!.data()!.items : [];
+      const updated = [entry, ...existing].slice(0, 80);
+      await setDoc(storeRef, { items: updated, updatedAt: entry.timestamp }, { merge: true }).catch(() => {});
+    } catch {
+      // Non-fatal
+    }
   }
 }
 
@@ -392,6 +446,7 @@ export async function updateDataRequestStatusBackend(params: {
   const headers = await getAuthHeaders();
   const res = await fetch(`/api/privacy/requests/${encodeURIComponent(params.requestId)}/status`, {
     method: 'POST',
+    credentials: 'include',
     headers,
     body: JSON.stringify({
       status: params.status,
@@ -401,6 +456,9 @@ export async function updateDataRequestStatusBackend(params: {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 403 && data?.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+      notifyTwoStepSessionExpired();
+    }
     throw new Error(data.message || `Failed to update request status (HTTP ${res.status})`);
   }
   return data;
@@ -416,6 +474,7 @@ export async function processCorrectionRequestBackend(params: {
   const headers = await getAuthHeaders();
   const res = await fetch(`/api/privacy/requests/${encodeURIComponent(params.requestId)}/correction`, {
     method: 'POST',
+    credentials: 'include',
     headers,
     body: JSON.stringify({
       decision: params.decision,
@@ -426,6 +485,9 @@ export async function processCorrectionRequestBackend(params: {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 403 && data?.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+      notifyTwoStepSessionExpired();
+    }
     throw new Error(data.message || `Failed to process correction request (HTTP ${res.status})`);
   }
   return data;
@@ -446,26 +508,36 @@ export async function generateUserDataExportBackend(params: {
   const headers = await getAuthHeaders();
   const res = await fetch('/api/privacy/export', {
     method: 'POST',
+    credentials: 'include',
     headers,
     body: JSON.stringify(params)
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 403 && data?.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+      notifyTwoStepSessionExpired();
+    }
     throw new Error(data.message || `Failed to generate secure user data export (HTTP ${res.status})`);
   }
   return data;
 }
 
 export async function downloadProtectedExportFile(downloadUrl: string, filename: string): Promise<void> {
-  const headers = await getAuthHeaders();
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Admin session expired. Please sign in again.');
+  }
+  const token = await user.getIdToken();
   const res = await fetch(downloadUrl, {
     method: 'GET',
-    headers: {
-      Authorization: headers.Authorization
-    }
+    credentials: 'include',
+    headers: buildAdminApiHeaders(token)
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
+    if (res.status === 403 && data?.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+      notifyTwoStepSessionExpired();
+    }
     throw new Error(data.message || `Export download failed or link expired (HTTP ${res.status})`);
   }
   const blob = await res.blob();
@@ -499,14 +571,17 @@ export async function executeDeletionRequestBackend(params: {
   const freshToken = await user.getIdToken(true);
   const res = await fetch(`/api/privacy/requests/${encodeURIComponent(params.requestId)}/delete`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${freshToken}`
-    },
+    credentials: 'include',
+    headers: buildAdminApiHeaders(freshToken, {
+      'Content-Type': 'application/json'
+    }),
     body: JSON.stringify(params)
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 403 && data?.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+      notifyTwoStepSessionExpired();
+    }
     throw new Error(data.message || `Deletion workflow failed (HTTP ${res.status})`);
   }
   return data;

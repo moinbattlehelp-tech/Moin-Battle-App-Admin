@@ -7,6 +7,7 @@ import {
   PaymentOrderStatus
 } from '../types';
 import { logAdminAction } from './adminService';
+import { buildAdminApiHeaders, notifyTwoStepSessionExpired } from './adminSessionClient';
 
 export const DEFAULT_LUMOUPI_SETTINGS: LumoupiSettings = {
   enabled: false,
@@ -34,10 +35,14 @@ async function getAdminBearerToken(): Promise<string> {
 export async function fetchLumoupiSettings(): Promise<LumoupiSettings> {
   const token = await getAdminBearerToken();
   const resp = await fetch('/api/payments/lumoupi/config', {
-    headers: { Authorization: `Bearer ${token}` }
+    credentials: 'include',
+    headers: buildAdminApiHeaders(token)
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
+    if (resp.status === 403 && data?.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+      notifyTwoStepSessionExpired();
+    }
     throw new Error(data?.message || `Failed to load Lumoupi configuration (HTTP ${resp.status}).`);
   }
   return {
@@ -58,14 +63,15 @@ export async function saveLumoupiSettings(input: {
   const token = await getAdminBearerToken();
   const resp = await fetch('/api/payments/lumoupi/config', {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
+    credentials: 'include',
+    headers: buildAdminApiHeaders(token, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(input)
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
+    if (resp.status === 403 && data?.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+      notifyTwoStepSessionExpired();
+    }
     throw new Error(data?.message || `Failed to save Lumoupi configuration (HTTP ${resp.status}).`);
   }
 
@@ -95,14 +101,15 @@ export async function testLumoupiConnection(input: {
   const token = await getAdminBearerToken();
   const resp = await fetch('/api/payments/lumoupi/test', {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
+    credentials: 'include',
+    headers: buildAdminApiHeaders(token, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(input)
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok && resp.status !== 200) {
+    if (resp.status === 403 && data?.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+      notifyTwoStepSessionExpired();
+    }
     throw new Error(data?.message || `Lumoupi API connection test failed (HTTP ${resp.status}).`);
   }
   return {
@@ -131,14 +138,15 @@ export async function verifyLumoupiOrderViaApi(params: {
   const token = await getAdminBearerToken();
   const resp = await fetch('/api/payments/lumoupi/verify', {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
+    credentials: 'include',
+    headers: buildAdminApiHeaders(token, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(params)
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
+    if (resp.status === 403 && data?.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+      notifyTwoStepSessionExpired();
+    }
     throw new Error(data?.message || `Lumoupi verification failed (HTTP ${resp.status}).`);
   }
 
@@ -180,9 +188,50 @@ function mapRawPaymentOrder(id: string, raw: Record<string, any>): PaymentOrder 
   const resolvedProvider = rawProvider || 'MANUAL_UPI';
   const orderId = String(raw.orderId || raw.order_id || id);
   const providerRefId =
-    raw.providerReferenceId || raw.utrNumber || raw.utr || raw.paymentId || raw.txn_id
-      ? String(raw.providerReferenceId || raw.utrNumber || raw.utr || raw.paymentId || raw.txn_id)
+    raw.providerReferenceId ||
+    raw.payuMihpayId ||
+    raw.razorpayPaymentId ||
+    raw.cfOrderId ||
+    raw.utrNumber ||
+    raw.utr ||
+    raw.paymentId ||
+    raw.txn_id
+      ? String(
+          raw.providerReferenceId ||
+            raw.payuMihpayId ||
+            raw.razorpayPaymentId ||
+            raw.cfOrderId ||
+            raw.utrNumber ||
+            raw.utr ||
+            raw.paymentId ||
+            raw.txn_id
+        )
       : undefined;
+
+  const gatewayLabel = raw.gatewayName
+    ? String(raw.gatewayName)
+    : resolvedProvider === 'LUMOUPI'
+    ? 'Lumoupi UPI'
+    : resolvedProvider === 'PAYU'
+    ? 'PayU'
+    : resolvedProvider === 'RAZORPAY'
+    ? 'Razorpay'
+    : resolvedProvider === 'CASHFREE'
+    ? 'Cashfree'
+    : 'Manual UPI';
+
+  const paymentMethodLabel = String(
+    raw.paymentMethod ||
+      (resolvedProvider === 'LUMOUPI'
+        ? 'LUMOUPI UPI'
+        : resolvedProvider === 'PAYU'
+        ? 'PAYU'
+        : resolvedProvider === 'RAZORPAY'
+        ? 'RAZORPAY'
+        : resolvedProvider === 'CASHFREE'
+        ? 'CASHFREE'
+        : 'MANUAL UPI')
+  );
 
   return {
     id,
@@ -193,20 +242,22 @@ function mapRawPaymentOrder(id: string, raw: Record<string, any>): PaymentOrder 
     freeFireName: raw.freeFireName || raw.ffName ? String(raw.freeFireName || raw.ffName) : undefined,
     freeFireUid: raw.freeFireUid || raw.ffUid ? String(raw.freeFireUid || raw.ffUid) : undefined,
     provider: resolvedProvider,
-    gatewayName: raw.gatewayName
-      ? String(raw.gatewayName)
-      : resolvedProvider === 'LUMOUPI'
-      ? 'Lumoupi UPI'
-      : 'Manual UPI',
+    gatewayName: gatewayLabel,
     orderId,
     paymentId: providerRefId,
     providerReferenceId: providerRefId,
     utrNumber: raw.utrNumber || raw.utr ? String(raw.utrNumber || raw.utr) : undefined,
     customerMobile: raw.customerMobile ? String(raw.customerMobile) : undefined,
     paymentUrl: raw.paymentUrl || raw.payment_url ? String(raw.paymentUrl || raw.payment_url) : undefined,
+    cfOrderId: raw.cfOrderId ? String(raw.cfOrderId) : undefined,
+    paymentSessionId: raw.paymentSessionId ? String(raw.paymentSessionId) : undefined,
+    razorpayOrderId: raw.razorpayOrderId ? String(raw.razorpayOrderId) : undefined,
+    razorpayPaymentId: raw.razorpayPaymentId ? String(raw.razorpayPaymentId) : undefined,
+    payuTxnId: raw.payuTxnId ? String(raw.payuTxnId) : undefined,
+    payuMihpayId: raw.payuMihpayId ? String(raw.payuMihpayId) : undefined,
     amount: Number(raw.amount ?? raw.orderAmount ?? 0) || 0,
     currency: String(raw.currency || raw.orderCurrency || 'INR'),
-    paymentMethod: String(raw.paymentMethod || (resolvedProvider === 'LUMOUPI' ? 'LUMOUPI UPI' : 'MANUAL UPI')),
+    paymentMethod: paymentMethodLabel,
     status: mappedStatus,
     orderStatus,
     rawStatus: rawOrderStatus,

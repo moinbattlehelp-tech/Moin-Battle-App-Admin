@@ -1,0 +1,91 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isDesignatedSuperAdmin() {
+      return isSignedIn() && (
+        request.auth.uid in [
+          'eezF2XrzTnbmxOhaYNRdaZwgl233',
+          '4OW4PUFY6sZsT6mwRdpSVs38b7s1',
+          'caIhHZFviNYTIvdjpoZGDR2JPlb2',
+          'I0ZkTa5p4cgCTzpOV1tOyHLdVm82'
+        ] ||
+        (request.auth.token.email_verified == true &&
+          request.auth.token.email in [
+            'moinbattlehelp@gmail.com',
+            'allgaming95110@gmail.com'
+          ])
+      );
+    }
+
+    function isAdmin() {
+      return isDesignatedSuperAdmin() || (
+        isSignedIn() &&
+        firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid)) &&
+        firestore.get(/databases/(default)/documents/admins/$(request.auth.uid)).data.active != false
+      );
+    }
+
+    function isValidImageUpload(maxSizeMb) {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= maxSizeMb * 1024 * 1024 &&
+        request.resource.contentType.matches('image/(png|jpeg|jpg|webp)');
+    }
+
+    // Public read-only app visual assets (admin-only write with strict MIME & 5MB size cap)
+    match /banners/{allPaths=**} {
+      allow read: if true;
+      allow write: if isAdmin() && isValidImageUpload(5);
+    }
+
+    match /payment_qr/{allPaths=**} {
+      allow read: if true;
+      allow write: if isDesignatedSuperAdmin() && isValidImageUpload(5);
+    }
+
+    match /qr_codes/{allPaths=**} {
+      allow read: if true;
+      allow write: if isDesignatedSuperAdmin() && isValidImageUpload(5);
+    }
+
+    match /tournaments/{allPaths=**} {
+      allow read: if true;
+      allow write: if isAdmin() && isValidImageUpload(5);
+    }
+
+    // User-private payment screenshots, kill proofs, support attachments & KYC docs
+    match /deposits/{userId}/{allPaths=**} {
+      allow read: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+      allow write: if isAdmin() || (isSignedIn() && request.auth.uid == userId && isValidImageUpload(5));
+    }
+
+    match /results/{userId}/{allPaths=**} {
+      allow read: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+      allow write: if isAdmin() || (isSignedIn() && request.auth.uid == userId && isValidImageUpload(5));
+    }
+
+    match /support/{userId}/{allPaths=**} {
+      allow read: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+      allow write: if isAdmin() || (isSignedIn() && request.auth.uid == userId && isValidImageUpload(5));
+    }
+
+    match /kyc/{userId}/{allPaths=**} {
+      allow read: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+      allow write: if isAdmin() || (isSignedIn() && request.auth.uid == userId && isValidImageUpload(5));
+    }
+
+    match /avatars/{userId}/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin() || (isSignedIn() && request.auth.uid == userId && isValidImageUpload(2));
+    }
+
+    // Deny all other storage paths by default
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
