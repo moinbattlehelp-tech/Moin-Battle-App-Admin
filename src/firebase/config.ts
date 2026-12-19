@@ -43,6 +43,7 @@ export const db = initFirestoreClient();
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 // Connection testing routine as required by Firebase skill
 export async function testConnection() {

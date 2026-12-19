@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import {
   User,
   signInWithPopup,
@@ -92,6 +92,7 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [twoStepFailedAttempts, setTwoStepFailedAttempts] = useState<number>(0);
   const [twoStepLockoutUntil, setTwoStepLockoutUntil] = useState<number>(0);
   const [twoStepRemainingSeconds, setTwoStepRemainingSeconds] = useState<number>(0);
+  const inFlightVerifyRef = useRef<{ uid: string; promise: Promise<AdminUser | null> } | null>(null);
 
   // Clean up any legacy client-side 2-step storage keys from earlier versions
   useEffect(() => {
@@ -170,26 +171,26 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   // Securely verify admin status via trusted server-side ID token verification + Firestore admins/{uid}
-  const verifyAndAuthorizeUser = async (firebaseUser: User | null): Promise<AdminUser | null> => {
-    if (!firebaseUser) {
-      clearInMemoryAdminSession();
-      setIsTwoStepVerified(false);
-      setTwoStepSetupRequired(false);
-      setCurrentUser(null);
-      setAdminProfile(null);
-      setIsLoading(false);
-      return null;
-    }
-
+  const runVerifyAndAuthorizeUser = async (firebaseUser: User): Promise<AdminUser | null> => {
     const isDesignatedSuperAdmin = isAllowlistedSuperAdminIdentity(
       firebaseUser.email,
       firebaseUser.uid,
       firebaseUser.emailVerified
     );
 
+    const requestVerifySession = async (token: string) => {
+      const res = await fetch('/api/admin/verify-session', {
+        method: 'POST',
+        credentials: 'include',
+        headers: buildAdminApiHeaders(token, { 'Content-Type': 'application/json' })
+      });
+      const body = await res.json().catch(() => ({}));
+      return { res, body };
+    };
+
     try {
-      // 1. Obtain fresh Firebase ID token
-      const idToken = await firebaseUser.getIdToken();
+      // 1. Obtain fresh Firebase ID token (retry once with force refresh on 401)
+      let idToken = await firebaseUser.getIdToken();
 
       // 2. Verify with trusted server-side endpoint (/api/admin/verify-session)
       let serverAuthResult: {
@@ -203,18 +204,26 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         sessionToken?: string;
         csrfToken?: string;
         expiresAt?: number;
+        errorCode?: string;
+        message?: string;
       } | null = null;
+      let serverHttpStatus: number | null = null;
+      let serverNetworkError = false;
 
       try {
-        const res = await fetch('/api/admin/verify-session', {
-          method: 'POST',
-          credentials: 'include',
-          headers: buildAdminApiHeaders(idToken, { 'Content-Type': 'application/json' })
-        });
-        if (res.ok) {
-          serverAuthResult = await res.json();
+        let attempt = await requestVerifySession(idToken);
+        if (attempt.res.status === 401) {
+          idToken = await firebaseUser.getIdToken(true);
+          attempt = await requestVerifySession(idToken);
+        }
+        serverHttpStatus = attempt.res.status;
+        if (attempt.res.ok) {
+          serverAuthResult = attempt.body;
+        } else {
+          serverAuthResult = attempt.body || null;
         }
       } catch (serverErr) {
+        serverNetworkError = true;
         console.warn('[Security] Server session verification notice:', serverErr);
       }
 
@@ -243,16 +252,19 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       }
 
-      if (!profile && serverAuthResult?.authorized) {
-        profile = {
-          uid: firebaseUser.uid,
-          email: (firebaseUser.email || '').toLowerCase(),
-          name: serverAuthResult.name || firebaseUser.displayName || 'Administrator',
-          role: (serverAuthResult.role as AdminRole) || (serverAuthResult.isSuperAdmin ? 'super_admin' : 'staff'),
-          active: true,
-          permissions: Array.isArray(serverAuthResult.permissions) ? serverAuthResult.permissions : ['all'],
-          createdAt: new Date().toISOString()
-        };
+      // Build profile when server explicitly authorized the account (or allowlisted Super Admin hits stale active flag)
+      if (serverAuthResult?.authorized === true) {
+        if (!profile || (isDesignatedSuperAdmin && serverAuthResult.isSuperAdmin && profile.active === false)) {
+          profile = {
+            uid: firebaseUser.uid,
+            email: (firebaseUser.email || '').toLowerCase(),
+            name: serverAuthResult.name || firebaseUser.displayName || profile?.name || 'Administrator',
+            role: (serverAuthResult.role as AdminRole) || (serverAuthResult.isSuperAdmin ? 'super_admin' : 'staff'),
+            active: true,
+            permissions: Array.isArray(serverAuthResult.permissions) ? serverAuthResult.permissions : ['all'],
+            createdAt: profile?.createdAt || new Date().toISOString()
+          };
+        }
       }
 
       // 5. Strict Authorization Check: must be explicitly verified by server authorization
@@ -268,16 +280,38 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setAuthError(null);
         await syncServerTwoStepStatus(firebaseUser, idToken);
         return profile;
-      } else {
-        console.warn(`[Security] Unauthorized Google login attempt blocked: ${firebaseUser.email} (UID: ${firebaseUser.uid})`);
-        clearInMemoryAdminSession();
-        setIsTwoStepVerified(false);
-        await signOut(auth);
-        setCurrentUser(null);
-        setAdminProfile(null);
-        setAuthError('Access Denied. This Google account is not authorized to access the Moin Battle Admin Panel.');
-        return null;
       }
+
+      clearInMemoryAdminSession();
+      setIsTwoStepVerified(false);
+      await signOut(auth);
+      setCurrentUser(null);
+      setAdminProfile(null);
+
+      if (serverNetworkError || (serverHttpStatus !== null && serverHttpStatus >= 500)) {
+        setAuthError(
+          serverAuthResult?.message ||
+            'Unable to reach the Admin verification server right now. Please refresh and try again.'
+        );
+      } else if (serverHttpStatus === 429) {
+        setAuthError('Too many login attempts. Please wait a minute and try again.');
+      } else if (serverHttpStatus === 401) {
+        setAuthError(
+          serverAuthResult?.message ||
+            'Google session token expired or could not be verified. Please sign in again.'
+        );
+      } else if (serverAuthResult?.errorCode === 'ACCOUNT_DISABLED') {
+        setAuthError(serverAuthResult.message || 'This Admin account has been disabled.');
+      } else {
+        const attemptedEmail = firebaseUser.email ? ` (${firebaseUser.email})` : '';
+        console.warn(
+          `[Security] Unauthorized Google login attempt blocked: ${firebaseUser.email} (UID: ${firebaseUser.uid})`
+        );
+        setAuthError(
+          `Access Denied. This Google account${attemptedEmail} is not authorized to access the Moin Battle Admin Panel.`
+        );
+      }
+      return null;
     } catch (err) {
       console.error('[Security] Admin verification error:', err);
       clearInMemoryAdminSession();
@@ -289,11 +323,37 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       setCurrentUser(null);
       setAdminProfile(null);
-      setAuthError('Access Denied. This Google account is not authorized to access the Moin Battle Admin Panel.');
+      setAuthError('Unable to complete Admin verification right now. Please try signing in again.');
       return null;
     } finally {
       setIsLoading(false);
     }
+  };
+
+  const verifyAndAuthorizeUser = async (firebaseUser: User | null): Promise<AdminUser | null> => {
+    if (!firebaseUser) {
+      inFlightVerifyRef.current = null;
+      clearInMemoryAdminSession();
+      setIsTwoStepVerified(false);
+      setTwoStepSetupRequired(false);
+      setCurrentUser(null);
+      setAdminProfile(null);
+      setIsLoading(false);
+      return null;
+    }
+
+    // Deduplicate concurrent auth checks triggered by both onAuthStateChanged and loginWithGoogle
+    if (inFlightVerifyRef.current && inFlightVerifyRef.current.uid === firebaseUser.uid) {
+      return inFlightVerifyRef.current.promise;
+    }
+
+    const promise = runVerifyAndAuthorizeUser(firebaseUser).finally(() => {
+      if (inFlightVerifyRef.current?.promise === promise) {
+        inFlightVerifyRef.current = null;
+      }
+    });
+    inFlightVerifyRef.current = { uid: firebaseUser.uid, promise };
+    return promise;
   };
 
   useEffect(() => {

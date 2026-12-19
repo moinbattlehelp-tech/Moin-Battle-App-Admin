@@ -411,18 +411,40 @@ async function verifyAdminBearerToken(req: any): Promise<{
   role: string;
   permissions: string[];
   authTime?: number;
+  authFailureReason?: 'MISSING_TOKEN' | 'TOKEN_INVALID' | 'ACCOUNT_DISABLED' | 'NOT_ALLOWLISTED';
 }> {
   const authHeader = String(req.headers?.authorization || '');
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   if (!token) {
-    return { authorized: false, isSuperAdmin: false, uid: '', email: '', name: '', role: '', permissions: [] };
+    return {
+      authorized: false,
+      isSuperAdmin: false,
+      uid: '',
+      email: '',
+      name: '',
+      role: '',
+      permissions: [],
+      authFailureReason: 'MISSING_TOKEN'
+    };
   }
 
   let decoded: any;
   try {
     decoded = await adminAuth.verifyIdToken(token);
-  } catch {
-    return { authorized: false, isSuperAdmin: false, uid: '', email: '', name: '', role: '', permissions: [] };
+  } catch (verifyErr: any) {
+    const errCode = String(verifyErr?.code || 'unknown');
+    const errMsg = verifyErr instanceof Error ? verifyErr.message : String(verifyErr || '');
+    console.warn('[AdminAuth] verifyIdToken failed:', errCode, errMsg.slice(0, 180));
+    return {
+      authorized: false,
+      isSuperAdmin: false,
+      uid: '',
+      email: '',
+      name: '',
+      role: '',
+      permissions: [],
+      authFailureReason: 'TOKEN_INVALID'
+    };
   }
   const uid = decoded.uid;
   const email = (decoded.email || '').toLowerCase();
@@ -469,7 +491,17 @@ async function verifyAdminBearerToken(req: any): Promise<{
   }
 
   if (docData && (docData.active === false || docData.status === 'disabled')) {
-    return { authorized: false, isSuperAdmin: false, uid, email, name, role: '', permissions: [], authTime };
+    return {
+      authorized: false,
+      isSuperAdmin: false,
+      uid,
+      email,
+      name,
+      role: '',
+      permissions: [],
+      authTime,
+      authFailureReason: 'ACCOUNT_DISABLED'
+    };
   }
 
   if (docData && docData.active !== false && docData.status !== 'disabled') {
@@ -501,7 +533,17 @@ async function verifyAdminBearerToken(req: any): Promise<{
     };
   }
 
-  return { authorized: false, isSuperAdmin: false, uid, email, name, role: '', permissions: [], authTime };
+  return {
+    authorized: false,
+    isSuperAdmin: false,
+    uid,
+    email,
+    name,
+    role: '',
+    permissions: [],
+    authTime,
+    authFailureReason: 'NOT_ALLOWLISTED'
+  };
 }
 
 function hasServerPrivacyPermission(
@@ -1551,6 +1593,9 @@ async function startServer() {
       const verification = await verifyAdminBearerToken(req);
       const bearerToken = extractBearerToken(req);
       if (!verification.authorized) {
+        const isTokenProblem =
+          verification.authFailureReason === 'TOKEN_INVALID' ||
+          verification.authFailureReason === 'MISSING_TOKEN';
         recordServerSecurityAudit({
           adminUid: verification.uid || 'anonymous',
           adminEmail: verification.email || '',
@@ -1558,12 +1603,25 @@ async function startServer() {
           recordId: 'verify-session',
           status: 'failure',
           req,
-          detail: 'Unauthorized Google account attempted admin login.',
+          detail: isTokenProblem
+            ? `Token verification failed (${verification.authFailureReason}).`
+            : `Unauthorized Google account attempted admin login (${verification.authFailureReason || 'NOT_ALLOWLISTED'}).`,
           persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken)
         });
+        if (isTokenProblem) {
+          return res.status(401).json({
+            authorized: false,
+            errorCode: verification.authFailureReason,
+            message: 'Session token could not be verified or has expired. Please try signing in again.'
+          });
+        }
         return res.status(403).json({
           authorized: false,
-          message: 'Access Denied. This Google account is not in the authorized Admin allowlist or active staff directory.'
+          errorCode: verification.authFailureReason || 'NOT_ALLOWLISTED',
+          message:
+            verification.authFailureReason === 'ACCOUNT_DISABLED'
+              ? 'This Admin account has been disabled. Contact a Super Admin.'
+              : 'Access Denied. This Google account is not in the authorized Admin allowlist or active staff directory.'
         });
       }
 
@@ -1604,10 +1662,15 @@ async function startServer() {
             }
           : {})
       });
-    } catch {
-      return res.status(401).json({
+    } catch (err) {
+      console.error(
+        '[AdminAuth] /api/admin/verify-session error:',
+        err instanceof Error ? err.message : String(err)
+      );
+      return res.status(500).json({
         authorized: false,
-        message: 'Invalid or expired Firebase ID token.'
+        errorCode: 'VERIFY_SESSION_ERROR',
+        message: 'Unable to verify Admin session on the server right now. Please try again.'
       });
     }
   });
