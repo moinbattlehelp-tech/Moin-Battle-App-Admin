@@ -48,17 +48,15 @@ import {
 import { readDocGatewayServer } from './src/services/gatewayCreditHelper';
 import { db } from './src/firebase/config';
 import { doc, setDoc, getDoc, getDocs, collection, runTransaction, deleteField } from 'firebase/firestore';
-import admin from 'firebase-admin';
-import {
-  initializeApp as initAdminApp,
-  getApps as getAdminApps,
-  getApp as getAdminApp,
-  cert
-} from 'firebase-admin/app';
-import { getAuth as getAdminAuth } from 'firebase-admin/auth';
-import { getMessaging } from 'firebase-admin/messaging';
-import { getFirestore as getAdminFirestore, FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from 'firebase-admin/firestore';
 import firebaseConfig from './firebase-applet-config.json';
+import {
+  getSharedAdminAuth,
+  getSharedAdminMessaging,
+  getSharedAdminFirestore,
+  configuredFirestoreDbId,
+  getAdminRuntimeDiagnostics
+} from './src/server/firebaseAdmin';
 import {
   hashTwoStepSecret,
   verifyTwoStepAgainstCandidates,
@@ -88,97 +86,10 @@ import {
   type SecurityAuditEvent
 } from './src/server/adminSecurity';
 
-const adminCredential = {
-  cert: (admin as unknown as { credential?: { cert?: typeof cert } })?.credential?.cert || cert
-};
-
-function normalizePrivateKey(rawKey?: string): string {
-  if (!rawKey) return '';
-  let key = rawKey.trim();
-  if ((key.startsWith('"') && key.endsWith('"')) || (key.startsWith("'") && key.endsWith("'"))) {
-    key = key.slice(1, -1);
-  }
-  return key.replace(/\\n/g, '\n');
-}
-
-function buildFirebaseAdminApp() {
-  if (getAdminApps().length) {
-    return getAdminApp();
-  }
-
-  const rawEnvProjectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
-  const rawEnvClientEmail = (process.env.FIREBASE_CLIENT_EMAIL || '').trim();
-  const rawEnvPrivateKey = normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY);
-
-  const missingEnvVars: string[] = [];
-  if (!rawEnvProjectId) missingEnvVars.push('FIREBASE_PROJECT_ID');
-  if (!rawEnvClientEmail) missingEnvVars.push('FIREBASE_CLIENT_EMAIL');
-  if (!rawEnvPrivateKey) missingEnvVars.push('FIREBASE_PRIVATE_KEY');
-
-  if (missingEnvVars.length > 0) {
-    console.warn(
-      `[MOIN BATTLE] Firebase Admin startup check: Missing environment variables: ${missingEnvVars.join(', ')}`
-    );
-  } else {
-    console.log(
-      `[MOIN BATTLE] Firebase Admin startup check: FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY are all present.`
-    );
-  }
-
-  let projectId =
-    rawEnvProjectId || (process.env.GOOGLE_CLOUD_PROJECT || firebaseConfig.projectId || '').trim();
-  let clientEmail = rawEnvClientEmail;
-  let privateKey = rawEnvPrivateKey;
-
-  const rawServiceAccountJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
-  if (rawServiceAccountJson && (!clientEmail || !privateKey)) {
-    try {
-      const parsed = JSON.parse(rawServiceAccountJson);
-      if (parsed && typeof parsed === 'object') {
-        projectId = projectId || String(parsed.project_id || parsed.projectId || '').trim();
-        clientEmail = clientEmail || String(parsed.client_email || parsed.clientEmail || '').trim();
-        privateKey = privateKey || normalizePrivateKey(String(parsed.private_key || parsed.privateKey || ''));
-      }
-    } catch {
-      console.warn('[MOIN_FCM] FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON; falling back to default credentials.');
-    }
-  }
-
-  if (projectId && clientEmail && privateKey) {
-    if (!privateKey.includes('BEGIN PRIVATE KEY')) {
-      console.warn(
-        '[MOIN BATTLE] Warning: Normalized FIREBASE_PRIVATE_KEY does not appear to contain a valid PEM "BEGIN PRIVATE KEY" header.'
-      );
-    }
-    console.log(
-      `[MOIN BATTLE] Initializing Firebase Admin SDK for project "${projectId}" using admin.credential.cert(...) with clientEmail "${clientEmail}".`
-    );
-    return initAdminApp({
-      projectId,
-      credential: adminCredential.cert({
-        projectId,
-        clientEmail,
-        privateKey
-      })
-    });
-  }
-
-  console.warn(
-    `[MOIN BATTLE] Initializing Firebase Admin SDK for project "${projectId}" using Application Default Credentials (ADC) because service-account credentials (FIREBASE_CLIENT_EMAIL / FIREBASE_PRIVATE_KEY) were not provided.`
-  );
-  return initAdminApp({ projectId });
-}
-
-const adminApp = buildFirebaseAdminApp();
-const adminAuth = getAdminAuth(adminApp);
-const adminMessaging = getMessaging(adminApp);
-const configuredDbId =
-  firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
-    ? firebaseConfig.firestoreDatabaseId
-    : undefined;
-const adminDb = configuredDbId
-  ? getAdminFirestore(adminApp, configuredDbId)
-  : getAdminFirestore(adminApp);
+const adminAuth = getSharedAdminAuth();
+const adminMessaging = getSharedAdminMessaging();
+const configuredDbId = configuredFirestoreDbId;
+const adminDb = getSharedAdminFirestore();
 
 const PRIMARY_ADMIN = {
   uid: 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82',
@@ -1619,14 +1530,14 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
           : {})
       });
     } catch (err) {
-      console.error(
-        '[AdminAuth] /api/admin/verify-session error:',
-        err instanceof Error ? err.message : String(err)
-      );
+      const errName = err instanceof Error ? err.name : 'Error';
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.error('[AdminAuth] /api/admin/verify-session error:', errName, errMsg);
       return res.status(500).json({
         authorized: false,
         errorCode: 'VERIFY_SESSION_ERROR',
-        message: 'Unable to verify Admin session on the server right now. Please try again.'
+        errorName: errName,
+        message: `Admin verification server error (${errName}). Check server logs or /api/health for details.`
       });
     }
   });
@@ -6396,7 +6307,13 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
 
   // Fast health endpoint for server readiness checks
   app.get('/api/health', (_req, res) => {
-    return res.status(200).json({ ok: true, status: 'healthy', port: PORT });
+    return res.status(200).json({
+      ok: true,
+      status: 'healthy',
+      service: 'moin-battle-admin-api',
+      port: PORT,
+      ...getAdminRuntimeDiagnostics()
+    });
   });
 
   // ----------------- VITE FRONTEND SPA INTEGRATION -----------------

@@ -1,6 +1,5 @@
 import crypto from 'crypto';
-import { initializeApp as initAdminApp, getApps as getAdminApps, getApp as getAdminApp } from 'firebase-admin/app';
-import { getFirestore as getAdminFirestore } from 'firebase-admin/firestore';
+import { getSharedAdminFirestore, configuredFirestoreDbId } from '../server/firebaseAdmin';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
   ActivePaymentGateway,
@@ -17,18 +16,8 @@ import {
 // CRITICAL: Never use https://api.lumoupi.online (SSL error). Always use https://lumoupi.online/api/v1.
 export const LUMOUPI_API_BASE_URL = 'https://lumoupi.online/api/v1';
 
-const adminApp = getAdminApps().length
-  ? getAdminApp()
-  : initAdminApp({ projectId: firebaseConfig.projectId });
-
-const configuredDbId =
-  firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
-    ? firebaseConfig.firestoreDatabaseId
-    : undefined;
-
-const adminDb = configuredDbId
-  ? getAdminFirestore(adminApp, configuredDbId)
-  : getAdminFirestore(adminApp);
+const configuredDbId = configuredFirestoreDbId;
+const adminDb = getSharedAdminFirestore();
 
 const FIRESTORE_DATABASE_ID = configuredDbId || '(default)';
 const FIRESTORE_DB_PATH = `projects/${firebaseConfig.projectId}/databases/${FIRESTORE_DATABASE_ID}`;

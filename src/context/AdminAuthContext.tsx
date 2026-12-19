@@ -453,11 +453,28 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setAuthError(
           'Admin verification API (/api/admin/verify-session) returned HTTP 404 Not Found. Verify the backend serverless function and vercel.json are deployed to production.'
         );
-      } else if (serverNetworkError || (serverHttpStatus !== null && serverHttpStatus >= 500)) {
+      } else if (serverNetworkError) {
         setAuthError(
-          serverAuthResult?.message ||
-            'Unable to reach the Admin verification server right now. Please refresh and try again.'
+          'Unable to reach the Admin verification server (network error). Please check your internet connection and try again.'
         );
+      } else if (serverHttpStatus !== null && serverHttpStatus >= 500) {
+        if (serverAuthResult?.message) {
+          const codeTag = serverAuthResult.errorCode ? `${serverAuthResult.errorCode}` : 'SERVER_ERROR';
+          setAuthError(`${serverAuthResult.message} (HTTP ${serverHttpStatus}: ${codeTag})`);
+        } else if (serverNonJsonResponse) {
+          const typeLabel = serverContentType || 'non-JSON';
+          console.warn(
+            `[Security] /api/admin/verify-session crashed with non-JSON HTTP ${serverHttpStatus} (${typeLabel})`
+          );
+          setAuthError(
+            `Admin verification server returned a server error (HTTP ${serverHttpStatus}, ${typeLabel}). Open /api/health and check Vercel Runtime Logs for details.`
+          );
+        } else {
+          const codeTag = serverAuthResult?.errorCode ? `: ${serverAuthResult.errorCode}` : '';
+          setAuthError(
+            `Admin verification server error (HTTP ${serverHttpStatus}${codeTag}). Please refresh and try again.`
+          );
+        }
       } else if (serverNonJsonResponse) {
         const typeLabel = serverContentType || 'non-JSON';
         console.warn(
