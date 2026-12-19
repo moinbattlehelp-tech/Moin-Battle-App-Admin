@@ -60,25 +60,43 @@ export function formatLockoutDuration(totalSeconds: number): string {
   return `${hrs}h ${mins}m ${remSec}s`;
 }
 
-// Designated Super Admin Allowlist (verified on both server-side and Firestore security rules)
-export const DESIGNATED_ADMIN_EMAIL = 'allgaming95110@gmail.com';
-export const DESIGNATED_ADMIN_EMAILS = ['moinbattlehelp@gmail.com', 'allgaming95110@gmail.com'];
-export const DESIGNATED_ADMIN_UID = 'eezF2XrzTnbmxOhaYNRdaZwgl233';
-export const DESIGNATED_ADMIN_UIDS = [
-  'eezF2XrzTnbmxOhaYNRdaZwgl233',
-  '4OW4PUFY6sZsT6mwRdpSVs38b7s1',
-  'caIhHZFviNYTIvdjpoZGDR2JPlb2',
-  'I0ZkTa5p4cgCTzpOV1tOyHLdVm82'
-];
+// Exactly two authorized Admin accounts (verified Firebase Auth UID + verified email pairs)
+export const PRIMARY_ADMIN = {
+  uid: 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82',
+  email: 'moinbattlehelp@gmail.com',
+  tier: 'primary' as const,
+  label: 'Primary Admin'
+};
+export const SECONDARY_ADMIN = {
+  uid: 'gVAbMBMPTDTVBdcCNOSxNnsNe',
+  email: 'allgaming95110@gmail.com',
+  tier: 'secondary' as const,
+  label: 'Secondary Admin'
+};
+export const AUTHORIZED_ADMINS = [PRIMARY_ADMIN, SECONDARY_ADMIN] as const;
+
+export const DESIGNATED_ADMIN_EMAIL = PRIMARY_ADMIN.email;
+export const DESIGNATED_ADMIN_EMAILS = [PRIMARY_ADMIN.email, SECONDARY_ADMIN.email];
+export const DESIGNATED_ADMIN_UID = PRIMARY_ADMIN.uid;
+export const DESIGNATED_ADMIN_UIDS = [PRIMARY_ADMIN.uid, SECONDARY_ADMIN.uid];
+
+export function getAuthorizedAdminEntry(
+  email?: string | null,
+  uid?: string | null,
+  emailVerified: boolean = false
+) {
+  if (!uid || !email || emailVerified !== true) return null;
+  const cleanUid = uid.trim();
+  const cleanEmail = email.trim().toLowerCase();
+  return AUTHORIZED_ADMINS.find((a) => a.uid === cleanUid && a.email === cleanEmail) || null;
+}
 
 export function isAllowlistedSuperAdminIdentity(
   email?: string | null,
   uid?: string | null,
-  emailVerified: boolean = true
+  emailVerified: boolean = false
 ): boolean {
-  if (uid && DESIGNATED_ADMIN_UIDS.includes(uid)) return true;
-  if (email && emailVerified && DESIGNATED_ADMIN_EMAILS.includes(email.toLowerCase())) return true;
-  return false;
+  return Boolean(getAuthorizedAdminEntry(email, uid, emailVerified));
 }
 
 export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -172,20 +190,59 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   // Securely verify admin status via trusted server-side ID token verification + Firestore admins/{uid}
   const runVerifyAndAuthorizeUser = async (firebaseUser: User): Promise<AdminUser | null> => {
-    const isDesignatedSuperAdmin = isAllowlistedSuperAdminIdentity(
+    const authorizedEntry = getAuthorizedAdminEntry(
       firebaseUser.email,
       firebaseUser.uid,
       firebaseUser.emailVerified
     );
+    const isDesignatedSuperAdmin = Boolean(authorizedEntry);
+
+    // Reject every Google account outside the exact two authorized UID + verified email pairs
+    if (!authorizedEntry) {
+      clearInMemoryAdminSession();
+      setIsTwoStepVerified(false);
+      try {
+        await signOut(auth);
+      } catch {
+        // ignore signout errors
+      }
+      setCurrentUser(null);
+      setAdminProfile(null);
+      setIsLoading(false);
+      const attemptedEmail = firebaseUser.email ? ` (${firebaseUser.email})` : '';
+      console.warn(
+        `[Security] Unauthorized Google login attempt blocked: ${firebaseUser.email} (UID: ${firebaseUser.uid}, verified: ${firebaseUser.emailVerified})`
+      );
+      setAuthError(
+        `Access Denied. This Google account${attemptedEmail} is not authorized to access the Moin Battle Admin Panel.`
+      );
+      return null;
+    }
 
     const requestVerifySession = async (token: string) => {
       const res = await fetch('/api/admin/verify-session', {
         method: 'POST',
         credentials: 'include',
+        redirect: 'manual',
         headers: buildAdminApiHeaders(token, { 'Content-Type': 'application/json' })
       });
-      const body = await res.json().catch(() => ({}));
-      return { res, body };
+      const isRedirect = res.type === 'opaqueredirect' || res.redirected;
+      const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+      let body: Record<string, any> = {};
+      let isJson = false;
+      if (!isRedirect) {
+        try {
+          const parsed = await res.json();
+          if (parsed && typeof parsed === 'object') {
+            body = parsed;
+            isJson = contentType.includes('application/json') || typeof parsed.authorized === 'boolean';
+          }
+        } catch {
+          body = {};
+          isJson = false;
+        }
+      }
+      return { res, body, isRedirect, isJson, contentType };
     };
 
     try {
@@ -197,6 +254,7 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         authorized?: boolean;
         isSuperAdmin?: boolean;
         role?: string;
+        adminTier?: 'primary' | 'secondary';
         permissions?: string[];
         name?: string;
         twoStepVerified?: boolean;
@@ -209,57 +267,62 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       } | null = null;
       let serverHttpStatus: number | null = null;
       let serverNetworkError = false;
+      let serverRedirected = false;
+      let serverNonJsonResponse = false;
+      let serverContentType = '';
 
       try {
         let attempt = await requestVerifySession(idToken);
-        if (attempt.res.status === 401) {
+        if (!attempt.isRedirect && attempt.res.status === 401) {
           idToken = await firebaseUser.getIdToken(true);
           attempt = await requestVerifySession(idToken);
         }
         serverHttpStatus = attempt.res.status;
-        if (attempt.res.ok) {
+        serverRedirected = attempt.isRedirect;
+        serverContentType = attempt.contentType;
+        serverNonJsonResponse = !attempt.isRedirect && !attempt.isJson;
+        if (!attempt.isRedirect && attempt.isJson) {
           serverAuthResult = attempt.body;
         } else {
-          serverAuthResult = attempt.body || null;
+          serverAuthResult = null;
         }
       } catch (serverErr) {
         serverNetworkError = true;
         console.warn('[Security] Server session verification notice:', serverErr);
       }
 
-      // 3. Fetch record from secure admins/{uid} / adminUsers/{uid} collection
+      // 3. Only read/sync Firestore admin profile after the server explicitly authorizes the session
       let profile: AdminUser | null = null;
-      try {
-        profile = await getAdminProfile(firebaseUser.uid);
-      } catch (readErr) {
-        console.warn('[Security] Non-fatal warning reading admin profile:', readErr);
-      }
-
-      // 4. If user is a designated allowlisted Super Admin, ensure their adminUsers/admins record is synced & active
-      if (isDesignatedSuperAdmin) {
-        try {
-          const synced = await bootstrapSuperAdmin({
-            uid: firebaseUser.uid,
-            email: firebaseUser.email || DESIGNATED_ADMIN_EMAIL,
-            displayName: firebaseUser.displayName || profile?.name || 'Super Admin'
-          });
-          profile = {
-            ...(profile || {}),
-            ...synced
-          };
-        } catch (bootErr) {
-          console.warn('[Security] Non-fatal warning provisioning allowlisted super admin:', bootErr);
-        }
-      }
-
-      // Build profile when server explicitly authorized the account (or allowlisted Super Admin hits stale active flag)
       if (serverAuthResult?.authorized === true) {
+        try {
+          profile = await getAdminProfile(firebaseUser.uid);
+        } catch (readErr) {
+          console.warn('[Security] Non-fatal warning reading admin profile:', readErr);
+        }
+
+        if (isDesignatedSuperAdmin) {
+          try {
+            const synced = await bootstrapSuperAdmin({
+              uid: authorizedEntry.uid,
+              email: authorizedEntry.email,
+              displayName: firebaseUser.displayName || profile?.name || authorizedEntry.label,
+              adminTier: authorizedEntry.tier
+            });
+            profile = {
+              ...(profile || {}),
+              ...synced
+            };
+          } catch (bootErr) {
+            console.warn('[Security] Non-fatal warning provisioning allowlisted super admin:', bootErr);
+          }
+        }
+
         if (!profile || (isDesignatedSuperAdmin && serverAuthResult.isSuperAdmin && profile.active === false)) {
           profile = {
-            uid: firebaseUser.uid,
-            email: (firebaseUser.email || '').toLowerCase(),
-            name: serverAuthResult.name || firebaseUser.displayName || profile?.name || 'Administrator',
-            role: (serverAuthResult.role as AdminRole) || (serverAuthResult.isSuperAdmin ? 'super_admin' : 'staff'),
+            uid: authorizedEntry.uid,
+            email: authorizedEntry.email,
+            name: serverAuthResult.name || firebaseUser.displayName || profile?.name || authorizedEntry.label,
+            role: 'super_admin',
             active: true,
             permissions: Array.isArray(serverAuthResult.permissions) ? serverAuthResult.permissions : ['all'],
             createdAt: profile?.createdAt || new Date().toISOString()
@@ -267,7 +330,7 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       }
 
-      // 5. Strict Authorization Check: must be explicitly verified by server authorization
+      // 4. Strict Authorization Check: must be explicitly verified by server authorization
       const isAuthorizedAdmin = Boolean(
         serverAuthResult?.authorized === true &&
         profile &&
@@ -288,10 +351,23 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setCurrentUser(null);
       setAdminProfile(null);
 
-      if (serverNetworkError || (serverHttpStatus !== null && serverHttpStatus >= 500)) {
+      if (serverRedirected) {
+        console.warn('[Security] /api/admin/verify-session was redirected (proxy/cookie check).');
+        setAuthError(
+          'Session verification was redirected by the browser preview proxy (session cookie missing or blocked). Please refresh the page or open the app in a full browser tab, then sign in again.'
+        );
+      } else if (serverNetworkError || (serverHttpStatus !== null && serverHttpStatus >= 500)) {
         setAuthError(
           serverAuthResult?.message ||
             'Unable to reach the Admin verification server right now. Please refresh and try again.'
+        );
+      } else if (serverNonJsonResponse) {
+        const typeLabel = serverContentType || 'non-JSON';
+        console.warn(
+          `[Security] /api/admin/verify-session returned non-JSON response: HTTP ${serverHttpStatus} (${typeLabel})`
+        );
+        setAuthError(
+          `Admin verification server returned an unexpected response (HTTP ${serverHttpStatus}, ${typeLabel}). Please ensure the backend server is running and reload the app.`
         );
       } else if (serverHttpStatus === 429) {
         setAuthError('Too many login attempts. Please wait a minute and try again.');
@@ -302,13 +378,24 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         );
       } else if (serverAuthResult?.errorCode === 'ACCOUNT_DISABLED') {
         setAuthError(serverAuthResult.message || 'This Admin account has been disabled.');
-      } else {
+      } else if (serverHttpStatus === 403 && serverAuthResult?.errorCode === 'NOT_ALLOWLISTED') {
         const attemptedEmail = firebaseUser.email ? ` (${firebaseUser.email})` : '';
         console.warn(
-          `[Security] Unauthorized Google login attempt blocked: ${firebaseUser.email} (UID: ${firebaseUser.uid})`
+          `[Security] Unauthorized Google login attempt blocked: ${firebaseUser.email} (UID: ${firebaseUser.uid}, verified: ${firebaseUser.emailVerified})`
         );
         setAuthError(
           `Access Denied. This Google account${attemptedEmail} is not authorized to access the Moin Battle Admin Panel.`
+        );
+      } else if (serverAuthResult?.authorized === true && profile?.active === false) {
+        setAuthError('This Admin profile is currently marked inactive. Contact a Super Admin.');
+      } else {
+        const codeSuffix = serverAuthResult?.errorCode ? `: ${serverAuthResult.errorCode}` : '';
+        console.warn(
+          `[Security] Unexpected verify-session failure: HTTP ${serverHttpStatus}${codeSuffix}`
+        );
+        setAuthError(
+          serverAuthResult?.message ||
+            `Unable to verify Admin session (HTTP ${serverHttpStatus ?? 'unknown'}${codeSuffix}). Please refresh and try again.`
         );
       }
       return null;
@@ -533,10 +620,11 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const hasPermission = (permission: string): boolean => {
     if (!adminProfile || !currentUser || !isTwoStepVerified) return false;
     if (adminProfile.active === false) return false;
-    if (adminProfile.role === 'super_admin') return true;
-    if (isAllowlistedSuperAdminIdentity(currentUser.email, currentUser.uid, currentUser.emailVerified)) return true;
-    if (adminProfile.permissions.includes('all')) return true;
-    return adminProfile.permissions.includes(permission);
+    if (!isAllowlistedSuperAdminIdentity(currentUser.email, currentUser.uid, currentUser.emailVerified)) {
+      return false;
+    }
+    return true;
+    void permission;
   };
 
   const refreshProfile = async () => {
@@ -549,22 +637,14 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     currentUser &&
     adminProfile &&
     adminProfile.active !== false &&
-    (
-      adminProfile.role === 'super_admin' ||
-      adminProfile.role === 'admin' ||
-      (adminProfile.permissions && adminProfile.permissions.length > 0) ||
-      isAllowlistedSuperAdminIdentity(currentUser.email, currentUser.uid, currentUser.emailVerified)
-    )
+    isAllowlistedSuperAdminIdentity(currentUser.email, currentUser.uid, currentUser.emailVerified)
   );
 
   const isSuperAdmin = Boolean(
     currentUser &&
     adminProfile &&
     adminProfile.active !== false &&
-    (
-      adminProfile.role === 'super_admin' ||
-      isAllowlistedSuperAdminIdentity(currentUser.email, currentUser.uid, currentUser.emailVerified)
-    )
+    isAllowlistedSuperAdminIdentity(currentUser.email, currentUser.uid, currentUser.emailVerified)
   );
 
   return (

@@ -252,14 +252,21 @@ export async function bootstrapSuperAdmin(user: {
   uid: string;
   email: string;
   displayName?: string | null;
+  adminTier?: 'primary' | 'secondary';
 }): Promise<AdminUser> {
   const nowIso = new Date().toISOString();
+  const isPrimary =
+    user.uid === 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82' &&
+    user.email.toLowerCase() === 'moinbattlehelp@gmail.com';
+  const resolvedTier = user.adminTier || (isPrimary ? 'primary' : 'secondary');
   const adminData: AdminUser & Record<string, any> = {
     uid: user.uid,
     id: user.uid,
     email: user.email.toLowerCase(),
     name: user.displayName || user.email.split('@')[0],
     role: 'super_admin',
+    adminTier: resolvedTier,
+    isPrimaryAdmin: resolvedTier === 'primary',
     active: true,
     isActive: true,
     isAdmin: true,
@@ -486,7 +493,7 @@ export function isTestOrSampleUser(u: Record<string, unknown> | UserProfile | nu
 
 function filterRealPlayers(userProfiles: UserProfile[]): UserProfile[] {
   const adminEmailsSet = new Set(['moinbattlehelp@gmail.com', 'allgaming95110@gmail.com']);
-  const adminUidsSet = new Set(['eezF2XrzTnbmxOhaYNRdaZwgl233', '4OW4PUFY6sZsT6mwRdpSVs38b7s1', 'caIhHZFviNYTIvdjpoZGDR2JPlb2']);
+  const adminUidsSet = new Set(['I0ZkTa5p4cgCTzpOV1tOyHLdVm82', 'gVAbMBMPTDTVBdcCNOSxNnsNe']);
   if (auth.currentUser?.uid) adminUidsSet.add(auth.currentUser.uid);
   if (auth.currentUser?.email) adminEmailsSet.add(auth.currentUser.email.toLowerCase());
 
@@ -700,7 +707,7 @@ export async function deleteTestUsersFromFirestore(): Promise<{
 }> {
   requireAuthenticatedAdmin('removing test user records');
   const adminEmailsSet = new Set(['moinbattlehelp@gmail.com', 'allgaming95110@gmail.com']);
-  const adminUidsSet = new Set(['eezF2XrzTnbmxOhaYNRdaZwgl233', '4OW4PUFY6sZsT6mwRdpSVs38b7s1', 'caIhHZFviNYTIvdjpoZGDR2JPlb2']);
+  const adminUidsSet = new Set(['I0ZkTa5p4cgCTzpOV1tOyHLdVm82', 'gVAbMBMPTDTVBdcCNOSxNnsNe']);
   if (auth.currentUser?.uid) adminUidsSet.add(auth.currentUser.uid);
   if (auth.currentUser?.email) adminEmailsSet.add(auth.currentUser.email.toLowerCase());
 
@@ -9499,7 +9506,7 @@ export async function fetchAuditLogs(): Promise<AuditLog[]> {
 // Seeds realistic Free Fire tournaments, sample users, and initial platform configuration
 export async function seedInitialEsportsData(): Promise<void> {
   const currentUser = auth.currentUser;
-  const adminEmail = currentUser?.email || 'allgaming95110@gmail.com';
+  const adminEmail = currentUser?.email || 'moinbattlehelp@gmail.com';
 
   // 1. Initial settings
   await saveAppSettings({
@@ -10962,13 +10969,12 @@ const healedPromoDocIds = new Set<string>();
 
 function isCurrentAuthUserAdmin(): boolean {
   const u = auth.currentUser;
-  if (!u) return false;
-  const email = (u.email || '').toLowerCase();
+  if (!u || !u.email || u.emailVerified !== true) return false;
+  const email = u.email.trim().toLowerCase();
+  const uid = u.uid.trim();
   return (
-    u.uid === 'eezF2XrzTnbmxOhaYNRdaZwgl233' ||
-    u.uid === '4OW4PUFY6sZsT6mwRdpSVs38b7s1' ||
-    u.uid === 'caIhHZFviNYTIvdjpoZGDR2JPlb2' ||
-    email === 'moinbattlehelp@gmail.com'
+    (uid === 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82' && email === 'moinbattlehelp@gmail.com') ||
+    (uid === 'gVAbMBMPTDTVBdcCNOSxNnsNe' && email === 'allgaming95110@gmail.com')
   );
 }
 

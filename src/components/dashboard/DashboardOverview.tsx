@@ -353,7 +353,7 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
 
     const DAY_MS = 24 * 60 * 60 * 1000;
     const adminEmailsSet = new Set(['moinbattlehelp@gmail.com', 'allgaming95110@gmail.com']);
-    const adminUidsSet = new Set(['eezF2XrzTnbmxOhaYNRdaZwgl233', '4OW4PUFY6sZsT6mwRdpSVs38b7s1', 'caIhHZFviNYTIvdjpoZGDR2JPlb2']);
+    const adminUidsSet = new Set(['I0ZkTa5p4cgCTzpOV1tOyHLdVm82', 'gVAbMBMPTDTVBdcCNOSxNnsNe']);
 
     // Merge prop users + any newly created live Firestore user docs + non-admin active Firebase Auth users
     const mergedUsersList: UserProfile[] = [];

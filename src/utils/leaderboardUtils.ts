@@ -3,7 +3,7 @@ import { DepositRequest, LeaderboardEntry, TournamentResult, UserProfile, Withdr
 export type LeaderboardPeriod = 'daily' | 'weekly' | 'monthly' | 'all_time';
 
 const ADMIN_EMAILS = new Set(['moinbattlehelp@gmail.com', 'allgaming95110@gmail.com']);
-const ADMIN_UIDS = new Set(['eezF2XrzTnbmxOhaYNRdaZwgl233', '4OW4PUFY6sZsT6mwRdpSVs38b7s1', 'caIhHZFviNYTIvdjpoZGDR2JPlb2']);
+const ADMIN_UIDS = new Set(['I0ZkTa5p4cgCTzpOV1tOyHLdVm82', 'gVAbMBMPTDTVBdcCNOSxNnsNe']);
 
 /**
  * Pure, dependency-free detector for test / dummy / sample / seed accounts.

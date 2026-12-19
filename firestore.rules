@@ -56,101 +56,42 @@ service cloud.firestore {
       );
     }
 
-    // Designated primary Admin Web accounts (verified UID + verified email)
+    // Primary Admin: exact verified Firebase Auth UID + email pair
+    function isPrimaryAdmin() {
+      return isSignedIn() &&
+        request.auth.uid == 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82' &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        request.auth.token.get('email_verified', false) == true &&
+        request.auth.token.email.lower() == 'moinbattlehelp@gmail.com';
+    }
+
+    // Secondary Admin: exact verified Firebase Auth UID + email pair
+    function isSecondaryAdmin() {
+      return isSignedIn() &&
+        request.auth.uid == 'gVAbMBMPTDTVBdcCNOSxNnsNe' &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        request.auth.token.get('email_verified', false) == true &&
+        request.auth.token.email.lower() == 'allgaming95110@gmail.com';
+    }
+
+    // Exact two authorized Admin Web accounts (strict UID + verified email match)
     function isDesignatedAdmin() {
-      return isSignedIn() && (
-        request.auth.uid == 'eezF2XrzTnbmxOhaYNRdaZwgl233' ||
-        request.auth.uid == '4OW4PUFY6sZsT6mwRdpSVs38b7s1' ||
-        request.auth.uid == 'caIhHZFviNYTIvdjpoZGDR2JPlb2' ||
-        request.auth.uid == 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82' ||
-        (
-          'email' in request.auth.token &&
-          request.auth.token.email is string &&
-          request.auth.token.get('email_verified', false) == true && (
-            request.auth.token.email.lower() == 'allgaming95110@gmail.com' ||
-            request.auth.token.email.lower() == 'moinbattlehelp@gmail.com'
-          )
-        )
-      );
+      return isPrimaryAdmin() || isSecondaryAdmin();
     }
 
-    // Active entry in adminUsers/{uid}
-    function hasActiveAdminUserDoc() {
-      return isSignedIn() &&
-        exists(/databases/$(database)/documents/adminUsers/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.get('active', true) != false &&
-        get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.get('status', 'active') != 'disabled';
-    }
-
-    // Active entry in admins/{uid}
-    function hasActiveLegacyAdminDoc() {
-      return isSignedIn() &&
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('active', true) != false &&
-        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('status', 'active') != 'disabled';
-    }
-
-    // Reusable helper: checks if the current user is an active Admin
+    // Reusable helper: checks if the current user is one of the two exact authorized Admins
     function isAdmin() {
-      return isSignedIn() && (
-        isDesignatedAdmin() ||
-        hasActiveAdminUserDoc() ||
-        hasActiveLegacyAdminDoc()
-      );
+      return isDesignatedAdmin();
     }
 
     function isSuperAdmin() {
-      return isSignedIn() && (
-        isDesignatedAdmin() ||
-        (
-          hasActiveAdminUserDoc() &&
-          (
-            get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.get('role', '') == 'super_admin' ||
-            'all' in get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.get('permissions', [])
-          )
-        ) ||
-        (
-          hasActiveLegacyAdminDoc() &&
-          (
-            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', '') == 'super_admin' ||
-            'all' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('permissions', [])
-          )
-        )
-      );
-    }
-
-    // Granular DPDP privacy permission check against active adminUsers/{uid} or admins/{uid}
-    function hasPrivacyPermissionInDoc(data, perm) {
-      return data.get('role', '') == 'super_admin' ||
-        'all' in data.get('permissions', []) ||
-        perm in data.get('permissions', []) ||
-        (
-          perm == 'privacy_view' && (
-            'privacy_process' in data.get('permissions', []) ||
-            'privacy_export' in data.get('permissions', []) ||
-            'privacy_delete' in data.get('permissions', [])
-          )
-        );
+      return isDesignatedAdmin();
     }
 
     function hasPrivacyPermission(perm) {
-      return isSignedIn() && (
-        isDesignatedAdmin() ||
-        (
-          hasActiveAdminUserDoc() &&
-          hasPrivacyPermissionInDoc(
-            get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data,
-            perm
-          )
-        ) ||
-        (
-          hasActiveLegacyAdminDoc() &&
-          hasPrivacyPermissionInDoc(
-            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data,
-            perm
-          )
-        )
-      );
+      return isDesignatedAdmin();
     }
 
     // Enforces 5-gateway (Manual UPI, Lumoupi, PayU, Razorpay, Cashfree) configuration and forbids secrets in public Firestore docs
@@ -366,21 +307,25 @@ service cloud.firestore {
     // 1. Admin RBAC Collections (adminUsers & admins)
     // ===============================================================
     match /adminUsers/{adminId} {
-      allow get: if isOwner(adminId) || isAdmin();
-      allow list: if isAdmin();
-      allow create, update: if isSuperAdmin() || (
-        isOwner(adminId) && isDesignatedAdmin()
+      allow get, list: if isAdmin();
+      allow create, update: if isSuperAdmin() && (
+        adminId == 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82' ||
+        adminId == 'gVAbMBMPTDTVBdcCNOSxNnsNe'
       );
-      allow delete: if isSuperAdmin() && adminId != 'eezF2XrzTnbmxOhaYNRdaZwgl233' && adminId != '4OW4PUFY6sZsT6mwRdpSVs38b7s1' && adminId != 'caIhHZFviNYTIvdjpoZGDR2JPlb2' && adminId != 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82';
+      allow delete: if isSuperAdmin() &&
+        adminId != 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82' &&
+        adminId != 'gVAbMBMPTDTVBdcCNOSxNnsNe';
     }
 
     match /admins/{adminId} {
-      allow get: if isOwner(adminId) || isAdmin();
-      allow list: if isAdmin();
-      allow create, update: if isSuperAdmin() || (
-        isOwner(adminId) && isDesignatedAdmin()
+      allow get, list: if isAdmin();
+      allow create, update: if isSuperAdmin() && (
+        adminId == 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82' ||
+        adminId == 'gVAbMBMPTDTVBdcCNOSxNnsNe'
       );
-      allow delete: if isSuperAdmin() && adminId != 'eezF2XrzTnbmxOhaYNRdaZwgl233' && adminId != '4OW4PUFY6sZsT6mwRdpSVs38b7s1' && adminId != 'caIhHZFviNYTIvdjpoZGDR2JPlb2' && adminId != 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82';
+      allow delete: if isSuperAdmin() &&
+        adminId != 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82' &&
+        adminId != 'gVAbMBMPTDTVBdcCNOSxNnsNe';
     }
 
     // ===============================================================

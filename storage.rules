@@ -5,28 +5,26 @@ service firebase.storage {
       return request.auth != null;
     }
 
+    function isPrimaryAdmin() {
+      return isSignedIn() &&
+        request.auth.uid == 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82' &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email.lower() == 'moinbattlehelp@gmail.com';
+    }
+
+    function isSecondaryAdmin() {
+      return isSignedIn() &&
+        request.auth.uid == 'gVAbMBMPTDTVBdcCNOSxNnsNe' &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email.lower() == 'allgaming95110@gmail.com';
+    }
+
     function isDesignatedSuperAdmin() {
-      return isSignedIn() && (
-        request.auth.uid in [
-          'eezF2XrzTnbmxOhaYNRdaZwgl233',
-          '4OW4PUFY6sZsT6mwRdpSVs38b7s1',
-          'caIhHZFviNYTIvdjpoZGDR2JPlb2',
-          'I0ZkTa5p4cgCTzpOV1tOyHLdVm82'
-        ] ||
-        (request.auth.token.email_verified == true &&
-          request.auth.token.email in [
-            'moinbattlehelp@gmail.com',
-            'allgaming95110@gmail.com'
-          ])
-      );
+      return isPrimaryAdmin() || isSecondaryAdmin();
     }
 
     function isAdmin() {
-      return isDesignatedSuperAdmin() || (
-        isSignedIn() &&
-        firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid)) &&
-        firestore.get(/databases/(default)/documents/admins/$(request.auth.uid)).data.active != false
-      );
+      return isDesignatedSuperAdmin();
     }
 
     function isValidImageUpload(maxSizeMb) {

@@ -129,8 +129,7 @@ export function canAccessTab(
 ): boolean {
   if (isSuperAdmin) return true;
   if (adminRole === 'super_admin') return true;
-  const emailLower = (userEmail || '').toLowerCase();
-  if (emailLower === 'allgaming95110@gmail.com' || emailLower === 'moinbattlehelp@gmail.com') return true;
+  void userEmail;
   if (tab === 'settings' || tab === 'roles') return false;
   if (hasPermission('all')) return true;
 

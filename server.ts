@@ -180,23 +180,35 @@ const adminDb = configuredDbId
   ? getAdminFirestore(adminApp, configuredDbId)
   : getAdminFirestore(adminApp);
 
-const ALLOWLISTED_SUPER_ADMIN_UIDS = new Set(
-  [
-    'eezF2XrzTnbmxOhaYNRdaZwgl233',
-    '4OW4PUFY6sZsT6mwRdpSVs38b7s1',
-    'caIhHZFviNYTIvdjpoZGDR2JPlb2',
-    'I0ZkTa5p4cgCTzpOV1tOyHLdVm82',
-    ...(process.env.SUPER_ADMIN_UIDS || '').split(',').map((s) => s.trim())
-  ].filter(Boolean)
-);
+const PRIMARY_ADMIN = {
+  uid: 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82',
+  email: 'moinbattlehelp@gmail.com',
+  tier: 'primary' as const,
+  label: 'Primary Admin'
+};
 
-const ALLOWLISTED_SUPER_ADMIN_EMAILS = new Set(
-  [
-    'moinbattlehelp@gmail.com',
-    'allgaming95110@gmail.com',
-    ...(process.env.SUPER_ADMIN_EMAILS || '').split(',').map((s) => s.trim().toLowerCase())
-  ].filter(Boolean)
-);
+const SECONDARY_ADMIN = {
+  uid: 'gVAbMBMPTDTVBdcCNOSxNnsNe',
+  email: 'allgaming95110@gmail.com',
+  tier: 'secondary' as const,
+  label: 'Secondary Admin'
+};
+
+const AUTHORIZED_ADMINS = [PRIMARY_ADMIN, SECONDARY_ADMIN] as const;
+
+const ALLOWLISTED_SUPER_ADMIN_UIDS = new Set<string>(AUTHORIZED_ADMINS.map((a) => a.uid));
+const ALLOWLISTED_SUPER_ADMIN_EMAILS = new Set<string>(AUTHORIZED_ADMINS.map((a) => a.email));
+
+function getAuthorizedAdminEntry(
+  uid?: string | null,
+  email?: string | null,
+  emailVerified: boolean = false
+) {
+  if (!uid || !email || emailVerified !== true) return null;
+  const cleanUid = String(uid).trim();
+  const cleanEmail = String(email).trim().toLowerCase();
+  return AUTHORIZED_ADMINS.find((a) => a.uid === cleanUid && a.email === cleanEmail) || null;
+}
 
 const FIRESTORE_REST_BASE_SERVER = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${configuredDbId || '(default)'}/documents`;
 
@@ -409,6 +421,7 @@ async function verifyAdminBearerToken(req: any): Promise<{
   email: string;
   name: string;
   role: string;
+  adminTier?: 'primary' | 'secondary';
   permissions: string[];
   authTime?: number;
   authFailureReason?: 'MISSING_TOKEN' | 'TOKEN_INVALID' | 'ACCOUNT_DISABLED' | 'NOT_ALLOWLISTED';
@@ -446,20 +459,16 @@ async function verifyAdminBearerToken(req: any): Promise<{
       authFailureReason: 'TOKEN_INVALID'
     };
   }
-  const uid = decoded.uid;
-  const email = (decoded.email || '').toLowerCase();
+  const uid = String(decoded.uid || '').trim();
+  const email = String(decoded.email || '').trim().toLowerCase();
   const emailVerified = decoded.email_verified === true;
   const name = decoded.name || (email ? email.split('@')[0] : 'Administrator');
   const authTime = typeof decoded.auth_time === 'number' ? decoded.auth_time : undefined;
 
-  const isAllowlistedSuperAdmin =
-    ALLOWLISTED_SUPER_ADMIN_UIDS.has(uid) ||
-    (emailVerified && ALLOWLISTED_SUPER_ADMIN_EMAILS.has(email)) ||
-    (decoded as Record<string, unknown>).super_admin === true ||
-    (decoded as Record<string, unknown>).role === 'super_admin';
+  const matchedAdmin = getAuthorizedAdminEntry(uid, email, emailVerified);
 
-  // Fast path: allowlisted Super Admin verified by Firebase Auth ID token requires 0 Firestore round-trips
-  if (isAllowlistedSuperAdmin) {
+  // Strict authorization: ONLY the exact Primary Admin and Secondary Admin UID + verified email pairs are authorized
+  if (matchedAdmin) {
     return {
       authorized: true,
       isSuperAdmin: true,
@@ -467,67 +476,7 @@ async function verifyAdminBearerToken(req: any): Promise<{
       email,
       name,
       role: 'super_admin',
-      permissions: ['all'],
-      authTime
-    };
-  }
-
-  const hasCustomAdminClaim =
-    (decoded as Record<string, unknown>).admin === true ||
-    (decoded as Record<string, unknown>).role === 'admin';
-
-  // Authoritative lookup in Firestore adminUsers/{uid} or admins/{uid} in parallel for non-allowlisted staff
-  let docData: Record<string, any> | null = null;
-  try {
-    const [adminUsersDoc, adminsDoc] = await Promise.all([
-      readDocWithAdminOrToken('adminUsers', uid, token),
-      readDocWithAdminOrToken('admins', uid, token)
-    ]);
-    if (adminUsersDoc || adminsDoc) {
-      docData = { ...(adminUsersDoc || {}), ...(adminsDoc || {}) };
-    }
-  } catch {
-    // Fallback to verified token & allowlist if Firestore read is unavailable
-  }
-
-  if (docData && (docData.active === false || docData.status === 'disabled')) {
-    return {
-      authorized: false,
-      isSuperAdmin: false,
-      uid,
-      email,
-      name,
-      role: '',
-      permissions: [],
-      authTime,
-      authFailureReason: 'ACCOUNT_DISABLED'
-    };
-  }
-
-  if (docData && docData.active !== false && docData.status !== 'disabled') {
-    const role = String(docData.role || 'staff');
-    const perms = Array.isArray(docData.permissions) ? docData.permissions.map(String) : [];
-    const isSuper = role === 'super_admin' || perms.includes('all');
-    return {
-      authorized: true,
-      isSuperAdmin: isSuper,
-      uid,
-      email,
-      name: docData.name || name,
-      role,
-      permissions: isSuper ? ['all'] : perms,
-      authTime
-    };
-  }
-
-  if (hasCustomAdminClaim) {
-    return {
-      authorized: true,
-      isSuperAdmin: false,
-      uid,
-      email,
-      name,
-      role: 'admin',
+      adminTier: matchedAdmin.tier,
       permissions: ['all'],
       authTime
     };
@@ -1615,6 +1564,9 @@ async function startServer() {
             message: 'Session token could not be verified or has expired. Please try signing in again.'
           });
         }
+        console.warn(
+          `[AdminAuth] verify-session rejected: reason=${verification.authFailureReason || 'NOT_ALLOWLISTED'} uidListed=${ALLOWLISTED_SUPER_ADMIN_UIDS.has(verification.uid)} emailListed=${ALLOWLISTED_SUPER_ADMIN_EMAILS.has(verification.email)}`
+        );
         return res.status(403).json({
           authorized: false,
           errorCode: verification.authFailureReason || 'NOT_ALLOWLISTED',
@@ -1651,6 +1603,7 @@ async function startServer() {
         email: verification.email,
         name: verification.name,
         role: verification.role,
+        adminTier: verification.adminTier,
         permissions: verification.permissions,
         twoStepVerified: twoStepCheck.valid,
         twoStepSetupRequired: setupRequired,
@@ -5611,27 +5564,11 @@ async function startServer() {
     }
     try {
       const decoded = await adminAuth.verifyIdToken(token);
-      const uid = decoded.uid;
-      const email = (decoded.email || '').toLowerCase();
+      const uid = String(decoded.uid || '').trim();
+      const email = String(decoded.email || '').trim().toLowerCase();
       const emailVerified = decoded.email_verified === true;
       const name = decoded.name || (email ? email.split('@')[0] : 'Player');
-      let isAdminCaller =
-        ALLOWLISTED_SUPER_ADMIN_UIDS.has(uid) ||
-        (emailVerified && ALLOWLISTED_SUPER_ADMIN_EMAILS.has(email)) ||
-        (decoded as Record<string, unknown>).super_admin === true ||
-        (decoded as Record<string, unknown>).role === 'super_admin' ||
-        (decoded as Record<string, unknown>).admin === true;
-
-      if (!isAdminCaller) {
-        const [adminUsersDoc, adminsDoc] = await Promise.all([
-          readDocWithAdminOrToken('adminUsers', uid, token).catch(() => null),
-          readDocWithAdminOrToken('admins', uid, token).catch(() => null)
-        ]);
-        const mergedAdmin = adminUsersDoc || adminsDoc ? { ...(adminUsersDoc || {}), ...(adminsDoc || {}) } : null;
-        if (mergedAdmin && mergedAdmin.active !== false && mergedAdmin.status !== 'disabled') {
-          isAdminCaller = true;
-        }
-      }
+      const isAdminCaller = Boolean(getAuthorizedAdminEntry(uid, email, emailVerified));
 
       return {
         authenticated: true,

@@ -36,7 +36,7 @@ import {
   FileEdit
 } from 'lucide-react';
 import { AdminRole, AdminUser } from '../../types';
-import { useAdminAuth } from '../../context/AdminAuthContext';
+import { useAdminAuth, getAuthorizedAdminEntry } from '../../context/AdminAuthContext';
 import { provisionStaffAdmin, deleteStaffAdmin, updateStaffPermissions, toggleAdminActiveStatus } from '../../services/adminService';
 
 interface RoleManagementProps {
@@ -378,8 +378,7 @@ export const RoleManagement: React.FC<RoleManagementProps> = ({
 
   // Revoke staff member
   const handleRevokeStaff = async (admin: AdminUser) => {
-    const emailLower = (admin.email || '').toLowerCase();
-    if (admin.uid === 'eezF2XrzTnbmxOhaYNRdaZwgl233' || admin.uid === '4OW4PUFY6sZsT6mwRdpSVs38b7s1' || admin.uid === 'caIhHZFviNYTIvdjpoZGDR2JPlb2' || emailLower === 'allgaming95110@gmail.com' || emailLower === 'moinbattlehelp@gmail.com') {
+    if (getAuthorizedAdminEntry(admin.email, admin.uid, true)) {
       showError('The designated Super Admin account cannot be revoked.');
       return;
     }
@@ -399,8 +398,7 @@ export const RoleManagement: React.FC<RoleManagementProps> = ({
 
   // Toggle admin active/disabled status
   const handleToggleStatus = async (admin: AdminUser) => {
-    const emailLower = (admin.email || '').toLowerCase();
-    const isMasterSuperAdmin = admin.uid === 'eezF2XrzTnbmxOhaYNRdaZwgl233' || admin.uid === '4OW4PUFY6sZsT6mwRdpSVs38b7s1' || admin.uid === 'caIhHZFviNYTIvdjpoZGDR2JPlb2' || emailLower === 'allgaming95110@gmail.com' || emailLower === 'moinbattlehelp@gmail.com';
+    const isMasterSuperAdmin = Boolean(getAuthorizedAdminEntry(admin.email, admin.uid, true));
     if (isMasterSuperAdmin) {
       showError('The designated Super Admin account cannot be disabled.');
       return;
@@ -534,8 +532,8 @@ export const RoleManagement: React.FC<RoleManagementProps> = ({
             currentAdmins.map((adm, idx) => {
               const adminName = adm?.name || adm?.email?.split('@')[0] || 'Staff Member';
               const initial = adminName ? adminName.charAt(0).toUpperCase() : 'A';
-              const admEmailLower = (adm?.email || '').toLowerCase();
-              const isMasterSuperAdmin = adm?.uid === 'eezF2XrzTnbmxOhaYNRdaZwgl233' || adm?.uid === '4OW4PUFY6sZsT6mwRdpSVs38b7s1' || adm?.uid === 'caIhHZFviNYTIvdjpoZGDR2JPlb2' || admEmailLower === 'allgaming95110@gmail.com' || admEmailLower === 'moinbattlehelp@gmail.com';
+              const authorizedEntry = getAuthorizedAdminEntry(adm?.email, adm?.uid, true);
+              const isMasterSuperAdmin = Boolean(authorizedEntry);
               const hasAllAccess = isMasterSuperAdmin || adm?.role === 'super_admin' || adm?.permissions?.includes('all');
               const assignedPerms = Array.isArray(adm?.permissions) ? adm.permissions : [];
 
@@ -551,9 +549,9 @@ export const RoleManagement: React.FC<RoleManagementProps> = ({
                     <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-white font-bold text-sm">{adminName}</span>
-                        {isMasterSuperAdmin && (
+                        {authorizedEntry && (
                           <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30 uppercase">
-                            Primary Super Admin
+                            {authorizedEntry.tier === 'primary' ? 'Primary Super Admin' : 'Secondary Super Admin'}
                           </span>
                         )}
                         {!isMasterSuperAdmin && hasAllAccess && (
