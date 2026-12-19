@@ -288,7 +288,8 @@ async function readDocWithAdminOrToken(
       .map((seg) => encodeURIComponent(seg))
       .join('/');
     const resp = await fetch(`${FIRESTORE_REST_BASE_SERVER}/${encodedPath}`, {
-      headers: { Authorization: `Bearer ${bearerToken}`, Accept: 'application/json' }
+      headers: { Authorization: `Bearer ${bearerToken}`, Accept: 'application/json' },
+      signal: AbortSignal.timeout(5000)
     });
     if (resp.status === 404 || !resp.ok) return null;
     const json = await resp.json();
@@ -338,7 +339,8 @@ async function writeDocWithAdminOrToken(
       'Content-Type': 'application/json',
       Accept: 'application/json'
     },
-    body: JSON.stringify({ fields })
+    body: JSON.stringify({ fields }),
+    signal: AbortSignal.timeout(5000)
   });
   if (!resp.ok) {
     throw new Error(`Firestore write denied or failed for ${colPath}/${docId} (HTTP ${resp.status})`);
@@ -561,8 +563,9 @@ const protectedPrivacyExports = new Map<string, ProtectedExportEntry>();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-async function startServer() {
+export async function createExpressApp(options?: { mountFrontend?: boolean }) {
   const app = express();
+  const mountFrontend = options?.mountFrontend !== false;
   const PORT = parseInt(process.env.PORT || '3000', 10);
 
   app.set('trust proxy', 1);
@@ -6397,44 +6400,60 @@ async function startServer() {
   });
 
   // ----------------- VITE FRONTEND SPA INTEGRATION -----------------
-  if (process.env.NODE_ENV === 'production') {
-    // In production, serve built frontend assets from dist
-    const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distPath, 'index.html'));
-    });
-  } else {
-    // Initialize Vite in background while opening port 3000 immediately so dev server readiness checks never time out
-    let viteMiddlewareHandler: express.RequestHandler | null = null;
-    const viteReadyPromise = import('vite')
-      .then(({ createServer: createViteServer }) =>
-        createViteServer({
-          server: { middlewareMode: true },
-          appType: 'spa',
-        })
-      )
-      .then((vite) => {
-        viteMiddlewareHandler = vite.middlewares;
-        return vite;
-      })
-      .catch((err) => {
-        console.error('[MOIN BATTLE] Vite dev middleware initialization failed:', err);
-        throw err;
+  if (mountFrontend) {
+    if (process.env.NODE_ENV === 'production') {
+      // In production, serve built frontend assets from dist
+      const distPath = path.resolve(__dirname, 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.resolve(distPath, 'index.html'));
       });
+    } else {
+      // Initialize Vite in background while opening port 3000 immediately so dev server readiness checks never time out
+      let viteMiddlewareHandler: express.RequestHandler | null = null;
+      const viteReadyPromise = import('vite')
+        .then(({ createServer: createViteServer }) =>
+          createViteServer({
+            server: { middlewareMode: true },
+            appType: 'spa',
+          })
+        )
+        .then((vite) => {
+          viteMiddlewareHandler = vite.middlewares;
+          return vite;
+        })
+        .catch((err) => {
+          console.error('[MOIN BATTLE] Vite dev middleware initialization failed:', err);
+          throw err;
+        });
 
-    app.use(async (req, res, next) => {
-      if (viteMiddlewareHandler) {
-        return viteMiddlewareHandler(req, res, next);
-      }
-      try {
-        const vite = await viteReadyPromise;
-        return vite.middlewares(req, res, next);
-      } catch (err) {
-        return next(err);
-      }
+      app.use(async (req, res, next) => {
+        if (viteMiddlewareHandler) {
+          return viteMiddlewareHandler(req, res, next);
+        }
+        try {
+          const vite = await viteReadyPromise;
+          return vite.middlewares(req, res, next);
+        } catch (err) {
+          return next(err);
+        }
+      });
+    }
+  } else {
+    app.use('/api', (_req, res) => {
+      return res.status(404).json({
+        ok: false,
+        errorCode: 'API_ROUTE_NOT_FOUND',
+        message: 'API endpoint not found.'
+      });
     });
   }
+
+  return { app, PORT, runUpcomingMatch15MinScheduler };
+}
+
+async function startServer() {
+  const { app, PORT, runUpcomingMatch15MinScheduler } = await createExpressApp({ mountFrontend: true });
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[MOIN BATTLE] Server started on http://0.0.0.0:${PORT}`);
@@ -6459,7 +6478,15 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('[MOIN BATTLE] Failed to start server:', err);
-  process.exit(1);
-});
+const isServerlessRuntime = Boolean(
+  process.env.VERCEL ||
+  process.env.NOW_REGION ||
+  process.env.AWS_LAMBDA_FUNCTION_NAME
+);
+
+if (!isServerlessRuntime) {
+  startServer().catch((err) => {
+    console.error('[MOIN BATTLE] Failed to start server:', err);
+    process.exit(1);
+  });
+}

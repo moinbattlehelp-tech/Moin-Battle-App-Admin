@@ -91,6 +91,46 @@ export function getAuthorizedAdminEntry(
   return AUTHORIZED_ADMINS.find((a) => a.uid === cleanUid && a.email === cleanEmail) || null;
 }
 
+const AUTH_REQUEST_TIMEOUT_MS = 15_000;
+const FIREBASE_TOKEN_TIMEOUT_MS = 10_000;
+const PROFILE_SYNC_TIMEOUT_MS = 8_000;
+const SIGNOUT_TIMEOUT_MS = 5_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)} seconds.`));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit,
+  timeoutMs: number = AUTH_REQUEST_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function isAllowlistedSuperAdminIdentity(
   email?: string | null,
   uid?: string | null,
@@ -147,11 +187,15 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const syncServerTwoStepStatus = async (firebaseUser: User, idToken: string) => {
     try {
-      const statusRes = await fetch('/api/admin/two-step/status', {
-        method: 'GET',
-        credentials: 'include',
-        headers: buildAdminApiHeaders(idToken)
-      });
+      const statusRes = await fetchWithTimeout(
+        '/api/admin/two-step/status',
+        {
+          method: 'GET',
+          credentials: 'include',
+          headers: buildAdminApiHeaders(idToken)
+        },
+        AUTH_REQUEST_TIMEOUT_MS
+      );
       if (!statusRes.ok) {
         clearInMemoryAdminSession();
         setIsTwoStepVerified(false);
@@ -202,9 +246,9 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       clearInMemoryAdminSession();
       setIsTwoStepVerified(false);
       try {
-        await signOut(auth);
+        await withTimeout(signOut(auth), SIGNOUT_TIMEOUT_MS, 'Firebase sign-out');
       } catch {
-        // ignore signout errors
+        // ignore signout errors or timeouts
       }
       setCurrentUser(null);
       setAdminProfile(null);
@@ -220,12 +264,16 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
 
     const requestVerifySession = async (token: string) => {
-      const res = await fetch('/api/admin/verify-session', {
-        method: 'POST',
-        credentials: 'include',
-        redirect: 'manual',
-        headers: buildAdminApiHeaders(token, { 'Content-Type': 'application/json' })
-      });
+      const res = await fetchWithTimeout(
+        '/api/admin/verify-session',
+        {
+          method: 'POST',
+          credentials: 'include',
+          redirect: 'manual',
+          headers: buildAdminApiHeaders(token, { 'Content-Type': 'application/json' })
+        },
+        AUTH_REQUEST_TIMEOUT_MS
+      );
       const isRedirect = res.type === 'opaqueredirect' || res.redirected;
       const contentType = String(res.headers.get('content-type') || '').toLowerCase();
       let body: Record<string, any> = {};
@@ -246,8 +294,12 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
 
     try {
-      // 1. Obtain fresh Firebase ID token (retry once with force refresh on 401)
-      let idToken = await firebaseUser.getIdToken();
+      // 1. Obtain fresh Firebase ID token (bounded timeout; retry once with force refresh on 401)
+      let idToken = await withTimeout(
+        firebaseUser.getIdToken(),
+        FIREBASE_TOKEN_TIMEOUT_MS,
+        'Firebase ID token fetch'
+      );
 
       // 2. Verify with trusted server-side endpoint (/api/admin/verify-session)
       let serverAuthResult: {
@@ -267,6 +319,7 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       } | null = null;
       let serverHttpStatus: number | null = null;
       let serverNetworkError = false;
+      let serverTimedOut = false;
       let serverRedirected = false;
       let serverNonJsonResponse = false;
       let serverContentType = '';
@@ -274,7 +327,11 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         let attempt = await requestVerifySession(idToken);
         if (!attempt.isRedirect && attempt.res.status === 401) {
-          idToken = await firebaseUser.getIdToken(true);
+          idToken = await withTimeout(
+            firebaseUser.getIdToken(true),
+            FIREBASE_TOKEN_TIMEOUT_MS,
+            'Firebase ID token refresh'
+          );
           attempt = await requestVerifySession(idToken);
         }
         serverHttpStatus = attempt.res.status;
@@ -287,7 +344,15 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           serverAuthResult = null;
         }
       } catch (serverErr) {
-        serverNetworkError = true;
+        const isAbort =
+          (serverErr instanceof DOMException && serverErr.name === 'AbortError') ||
+          (serverErr instanceof Error &&
+            (serverErr.name === 'AbortError' || serverErr.message.toLowerCase().includes('timed out')));
+        if (isAbort) {
+          serverTimedOut = true;
+        } else {
+          serverNetworkError = true;
+        }
         console.warn('[Security] Server session verification notice:', serverErr);
       }
 
@@ -295,19 +360,27 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       let profile: AdminUser | null = null;
       if (serverAuthResult?.authorized === true) {
         try {
-          profile = await getAdminProfile(firebaseUser.uid);
+          profile = await withTimeout(
+            getAdminProfile(firebaseUser.uid),
+            PROFILE_SYNC_TIMEOUT_MS,
+            'Firestore admin profile lookup'
+          );
         } catch (readErr) {
           console.warn('[Security] Non-fatal warning reading admin profile:', readErr);
         }
 
         if (isDesignatedSuperAdmin) {
           try {
-            const synced = await bootstrapSuperAdmin({
-              uid: authorizedEntry.uid,
-              email: authorizedEntry.email,
-              displayName: firebaseUser.displayName || profile?.name || authorizedEntry.label,
-              adminTier: authorizedEntry.tier
-            });
+            const synced = await withTimeout(
+              bootstrapSuperAdmin({
+                uid: authorizedEntry.uid,
+                email: authorizedEntry.email,
+                displayName: firebaseUser.displayName || profile?.name || authorizedEntry.label,
+                adminTier: authorizedEntry.tier
+              }),
+              PROFILE_SYNC_TIMEOUT_MS,
+              'Firestore admin profile sync'
+            );
             profile = {
               ...(profile || {}),
               ...synced
@@ -341,20 +414,44 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setCurrentUser(firebaseUser);
         setAdminProfile(profile);
         setAuthError(null);
-        await syncServerTwoStepStatus(firebaseUser, idToken);
+        if (serverAuthResult?.twoStepVerified && serverAuthResult.sessionToken && serverAuthResult.csrfToken && serverAuthResult.expiresAt) {
+          setInMemoryAdminSession({
+            sessionToken: String(serverAuthResult.sessionToken),
+            csrfToken: String(serverAuthResult.csrfToken),
+            expiresAt: Number(serverAuthResult.expiresAt),
+            uid: firebaseUser.uid
+          });
+          setTwoStepSetupRequired(Boolean(serverAuthResult.twoStepSetupRequired));
+          setIsTwoStepVerified(true);
+        } else {
+          setTwoStepSetupRequired(Boolean(serverAuthResult?.twoStepSetupRequired));
+          await syncServerTwoStepStatus(firebaseUser, idToken);
+        }
         return profile;
       }
 
       clearInMemoryAdminSession();
       setIsTwoStepVerified(false);
-      await signOut(auth);
+      try {
+        await withTimeout(signOut(auth), SIGNOUT_TIMEOUT_MS, 'Firebase sign-out');
+      } catch {
+        // ignore signout errors or timeouts
+      }
       setCurrentUser(null);
       setAdminProfile(null);
 
-      if (serverRedirected) {
+      if (serverTimedOut) {
+        setAuthError(
+          'Admin verification timed out after 15 seconds. Please check your connection or confirm the backend API (/api/admin/verify-session) is responding, then try signing in again.'
+        );
+      } else if (serverRedirected) {
         console.warn('[Security] /api/admin/verify-session was redirected (proxy/cookie check).');
         setAuthError(
           'Session verification was redirected by the browser preview proxy (session cookie missing or blocked). Please refresh the page or open the app in a full browser tab, then sign in again.'
+        );
+      } else if (serverHttpStatus === 404) {
+        setAuthError(
+          'Admin verification API (/api/admin/verify-session) returned HTTP 404 Not Found. Verify the backend serverless function and vercel.json are deployed to production.'
         );
       } else if (serverNetworkError || (serverHttpStatus !== null && serverHttpStatus >= 500)) {
         setAuthError(
@@ -404,13 +501,18 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       clearInMemoryAdminSession();
       setIsTwoStepVerified(false);
       try {
-        await signOut(auth);
+        await withTimeout(signOut(auth), SIGNOUT_TIMEOUT_MS, 'Firebase sign-out');
       } catch {
-        // ignore signout errors
+        // ignore signout errors or timeouts
       }
       setCurrentUser(null);
       setAdminProfile(null);
-      setAuthError('Unable to complete Admin verification right now. Please try signing in again.');
+      const isTimeout = err instanceof Error && err.message.toLowerCase().includes('timed out');
+      setAuthError(
+        isTimeout
+          ? 'Admin verification timed out after 15 seconds. Please check your connection and try signing in again.'
+          : 'Unable to complete Admin verification right now. Please try signing in again.'
+      );
       return null;
     } finally {
       setIsLoading(false);
@@ -444,11 +546,29 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   useEffect(() => {
+    let authStateResolved = false;
+    const safetyTimer = setTimeout(() => {
+      if (!authStateResolved) {
+        console.warn('[Security] onAuthStateChanged did not respond within 15s.');
+        clearInMemoryAdminSession();
+        setIsTwoStepVerified(false);
+        setCurrentUser(null);
+        setAdminProfile(null);
+        setAuthError('Authentication check timed out after 15 seconds. Please refresh and sign in again.');
+        setIsLoading(false);
+      }
+    }, AUTH_REQUEST_TIMEOUT_MS);
+
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      authStateResolved = true;
+      clearTimeout(safetyTimer);
       await verifyAndAuthorizeUser(user);
     });
 
-    return () => unsubscribe();
+    return () => {
+      clearTimeout(safetyTimer);
+      unsubscribe();
+    };
   }, []);
 
   const verifyTwoStepCode = async (
@@ -468,13 +588,17 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
 
     try {
-      const idToken = await activeUser.getIdToken();
-      const resp = await fetch('/api/admin/two-step/verify', {
-        method: 'POST',
-        credentials: 'include',
-        headers: buildAdminApiHeaders(idToken, { 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ code: cleaned })
-      });
+      const idToken = await withTimeout(activeUser.getIdToken(), FIREBASE_TOKEN_TIMEOUT_MS, 'Firebase ID token fetch');
+      const resp = await fetchWithTimeout(
+        '/api/admin/two-step/verify',
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: buildAdminApiHeaders(idToken, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ code: cleaned })
+        },
+        AUTH_REQUEST_TIMEOUT_MS
+      );
       const data = await resp.json().catch(() => ({}));
 
       if (data.setupRequired) {
@@ -508,8 +632,15 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       setAuthError(data.message || 'Invalid Code. Try Again.');
       return false;
-    } catch {
-      setAuthError('Unable to reach server for 2-Step Verification. Please try again.');
+    } catch (err) {
+      const isTimeout =
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && (err.name === 'AbortError' || err.message.toLowerCase().includes('timed out')));
+      setAuthError(
+        isTimeout
+          ? '2-Step Verification timed out after 15 seconds. Please try again.'
+          : 'Unable to reach server for 2-Step Verification. Please try again.'
+      );
       return false;
     }
   };
@@ -528,13 +659,17 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
 
     try {
-      const idToken = await activeUser.getIdToken();
-      const resp = await fetch('/api/admin/two-step/setup', {
-        method: 'POST',
-        credentials: 'include',
-        headers: buildAdminApiHeaders(idToken, { 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ code: cleaned })
-      });
+      const idToken = await withTimeout(activeUser.getIdToken(), FIREBASE_TOKEN_TIMEOUT_MS, 'Firebase ID token fetch');
+      const resp = await fetchWithTimeout(
+        '/api/admin/two-step/setup',
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: buildAdminApiHeaders(idToken, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ code: cleaned })
+        },
+        AUTH_REQUEST_TIMEOUT_MS
+      );
       const data = await resp.json().catch(() => ({}));
 
       if (resp.ok && data.verified && data.sessionToken && data.csrfToken && data.expiresAt) {
@@ -555,8 +690,15 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       setAuthError(data.message || 'Failed to initialize Two-Step Verification secret.');
       return false;
-    } catch {
-      setAuthError('Unable to reach server to initialize Two-Step Verification.');
+    } catch (err) {
+      const isTimeout =
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && (err.name === 'AbortError' || err.message.toLowerCase().includes('timed out')));
+      setAuthError(
+        isTimeout
+          ? 'Two-Step setup timed out after 15 seconds. Please try again.'
+          : 'Unable to reach server to initialize Two-Step Verification.'
+      );
       return false;
     }
   };
@@ -595,20 +737,26 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     try {
       const activeUser = currentUser || auth.currentUser;
-      const idToken = activeUser ? await activeUser.getIdToken().catch(() => '') : '';
-      await fetch('/api/admin/two-step/logout', {
-        method: 'POST',
-        credentials: 'include',
-        headers: idToken
-          ? buildAdminApiHeaders(idToken, { 'Content-Type': 'application/json' })
-          : { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }
-      }).catch(() => {});
+      const idToken = activeUser
+        ? await withTimeout(activeUser.getIdToken(), SIGNOUT_TIMEOUT_MS, 'Firebase token').catch(() => '')
+        : '';
+      await fetchWithTimeout(
+        '/api/admin/two-step/logout',
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: idToken
+            ? buildAdminApiHeaders(idToken, { 'Content-Type': 'application/json' })
+            : { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }
+        },
+        SIGNOUT_TIMEOUT_MS
+      ).catch(() => {});
     } finally {
       clearInMemoryAdminSession();
     }
 
     try {
-      await signOut(auth);
+      await withTimeout(signOut(auth), SIGNOUT_TIMEOUT_MS, 'Firebase sign-out');
     } catch (e) {
       console.warn('Sign out warning:', e);
     }
