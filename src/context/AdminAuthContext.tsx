@@ -146,6 +146,7 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [isLoading, setIsLoading] = useState<boolean>(true);
   // Authoritative Two-Step verification state comes strictly from backend APIs (never sessionStorage/localStorage)
   const [isTwoStepVerified, setIsTwoStepVerified] = useState<boolean>(false);
+  const [sessionExpiresAt, setSessionExpiresAt] = useState<number>(0);
   const [twoStepSetupRequired, setTwoStepSetupRequired] = useState<boolean>(false);
   const [twoStepFailedAttempts, setTwoStepFailedAttempts] = useState<number>(0);
   const [twoStepLockoutUntil, setTwoStepLockoutUntil] = useState<number>(0);
@@ -164,12 +165,96 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     const handleSessionExpired = () => {
       clearInMemoryAdminSession();
+      setSessionExpiresAt(0);
       setIsTwoStepVerified(false);
       setAuthError('Your 2-Step Verification session expired. Please enter your 2-Step code again to continue.');
     };
     window.addEventListener(ADMIN_2SV_EXPIRED_EVENT, handleSessionExpired);
     return () => window.removeEventListener(ADMIN_2SV_EXPIRED_EVENT, handleSessionExpired);
   }, []);
+
+  // Safely refresh an active 2-Step session shortly before its configured TTL expires.
+  // Never logs the user out on transient network or Firestore quota (503) errors.
+  useEffect(() => {
+    if (!currentUser || !isTwoStepVerified || !sessionExpiresAt) return;
+    const remainingMs = sessionExpiresAt - Date.now();
+    if (remainingMs <= 0) return;
+
+    const refreshLeadMs = Math.min(5 * 60_000, Math.max(60_000, Math.floor(remainingMs * 0.2)));
+    const delayMs = Math.max(15_000, remainingMs - refreshLeadMs);
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const runRefresh = async () => {
+      if (cancelled) return;
+      try {
+        const activeUser = auth.currentUser || currentUser;
+        const idToken = await withTimeout(
+          activeUser.getIdToken(),
+          FIREBASE_TOKEN_TIMEOUT_MS,
+          'Firebase ID token fetch'
+        );
+        const resp = await fetchWithTimeout(
+          '/api/admin/two-step/refresh',
+          {
+            method: 'POST',
+            credentials: 'include',
+            headers: buildAdminApiHeaders(idToken, { 'Content-Type': 'application/json' })
+          },
+          AUTH_REQUEST_TIMEOUT_MS
+        );
+        if (cancelled) return;
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data.verified && data.sessionToken && data.csrfToken && data.expiresAt) {
+          const nextExp = Number(data.expiresAt);
+          setInMemoryAdminSession({
+            sessionToken: String(data.sessionToken),
+            csrfToken: String(data.csrfToken),
+            expiresAt: nextExp,
+            uid: activeUser.uid
+          });
+          setSessionExpiresAt(nextExp);
+          return;
+        }
+        if (
+          (resp.status === 403 && data?.errorCode === 'TWO_STEP_SESSION_REQUIRED') ||
+          data?.errorCode === 'ACCOUNT_DISABLED' ||
+          data?.errorCode === 'NOT_ALLOWLISTED'
+        ) {
+          clearInMemoryAdminSession();
+          setSessionExpiresAt(0);
+          setIsTwoStepVerified(false);
+          setAuthError(
+            data?.message || 'Your 2-Step Verification session expired. Please enter your 2-Step code again to continue.'
+          );
+          return;
+        }
+        // Transient failure (e.g. 503 quota / 5xx): keep current valid session alive and retry once before expiry
+        if (sessionExpiresAt - Date.now() > 30_000) {
+          retryTimer = setTimeout(() => {
+            void runRefresh();
+          }, Math.min(60_000, Math.max(15_000, sessionExpiresAt - Date.now() - 20_000)));
+        }
+      } catch {
+        // Network blip during background refresh: do not force logout while current session is unexpired
+        if (!cancelled && sessionExpiresAt - Date.now() > 30_000) {
+          retryTimer = setTimeout(() => {
+            void runRefresh();
+          }, Math.min(60_000, Math.max(15_000, sessionExpiresAt - Date.now() - 20_000)));
+        }
+      }
+    };
+
+    const timer = setTimeout(() => {
+      void runRefresh();
+    }, delayMs);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      if (retryTimer) clearTimeout(retryTimer);
+    };
+  }, [currentUser, isTwoStepVerified, sessionExpiresAt]);
 
   useEffect(() => {
     const updateTimer = () => {
@@ -215,19 +300,23 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
 
       if (data.verified && data.sessionToken && data.csrfToken && data.expiresAt) {
+        const nextExp = Number(data.expiresAt);
         setInMemoryAdminSession({
           sessionToken: String(data.sessionToken),
           csrfToken: String(data.csrfToken),
-          expiresAt: Number(data.expiresAt),
+          expiresAt: nextExp,
           uid: firebaseUser.uid
         });
+        setSessionExpiresAt(nextExp);
         setIsTwoStepVerified(true);
       } else {
         clearInMemoryAdminSession();
+        setSessionExpiresAt(0);
         setIsTwoStepVerified(false);
       }
     } catch {
       clearInMemoryAdminSession();
+      setSessionExpiresAt(0);
       setIsTwoStepVerified(false);
     }
   };
@@ -422,12 +511,14 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setAdminProfile(profile);
         setAuthError(null);
         if (serverAuthResult?.twoStepVerified && serverAuthResult.sessionToken && serverAuthResult.csrfToken && serverAuthResult.expiresAt) {
+          const nextExp = Number(serverAuthResult.expiresAt);
           setInMemoryAdminSession({
             sessionToken: String(serverAuthResult.sessionToken),
             csrfToken: String(serverAuthResult.csrfToken),
-            expiresAt: Number(serverAuthResult.expiresAt),
+            expiresAt: nextExp,
             uid: firebaseUser.uid
           });
+          setSessionExpiresAt(nextExp);
           setTwoStepSetupRequired(Boolean(serverAuthResult.twoStepSetupRequired));
           setIsTwoStepVerified(true);
         } else if (
@@ -446,6 +537,7 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             setTwoStepRemainingSeconds(0);
           }
           clearInMemoryAdminSession();
+          setSessionExpiresAt(0);
           setIsTwoStepVerified(false);
         } else {
           setTwoStepSetupRequired(Boolean(serverAuthResult?.twoStepSetupRequired));
@@ -455,6 +547,7 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
 
       clearInMemoryAdminSession();
+      setSessionExpiresAt(0);
       setIsTwoStepVerified(false);
       try {
         await withTimeout(signOut(auth), SIGNOUT_TIMEOUT_MS, 'Firebase sign-out');
@@ -649,12 +742,14 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
 
       if (resp.ok && data.verified && data.sessionToken && data.csrfToken && data.expiresAt) {
+        const nextExp = Number(data.expiresAt);
         setInMemoryAdminSession({
           sessionToken: String(data.sessionToken),
           csrfToken: String(data.csrfToken),
-          expiresAt: Number(data.expiresAt),
+          expiresAt: nextExp,
           uid: activeUser.uid
         });
+        setSessionExpiresAt(nextExp);
         setIsTwoStepVerified(true);
         setTwoStepSetupRequired(false);
         setTwoStepFailedAttempts(0);
@@ -714,12 +809,14 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const data = await resp.json().catch(() => ({}));
 
       if (resp.ok && data.verified && data.sessionToken && data.csrfToken && data.expiresAt) {
+        const nextExp = Number(data.expiresAt);
         setInMemoryAdminSession({
           sessionToken: String(data.sessionToken),
           csrfToken: String(data.csrfToken),
-          expiresAt: Number(data.expiresAt),
+          expiresAt: nextExp,
           uid: activeUser.uid
         });
+        setSessionExpiresAt(nextExp);
         setTwoStepSetupRequired(false);
         setIsTwoStepVerified(true);
         setTwoStepFailedAttempts(0);
@@ -773,6 +870,7 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const logout = async () => {
     setIsLoading(true);
     setAuthError(null);
+    setSessionExpiresAt(0);
     setIsTwoStepVerified(false);
     setTwoStepSetupRequired(false);
 

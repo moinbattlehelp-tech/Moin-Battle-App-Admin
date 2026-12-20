@@ -16,19 +16,37 @@ export const ADMIN_2SV_HEADER_NAME = 'x-admin-2fa-session';
 export const ADMIN_CSRF_HEADER_NAME = 'x-csrf-token';
 
 // Ephemeral in-memory fallback signing key when ADMIN_SESSION_SECRET is not provided via env
-const SESSION_SIGNING_SECRET = (() => {
-  const envKey = String(process.env.ADMIN_SESSION_SECRET || '').trim();
-  if (envKey.length >= 32) {
-    return Buffer.from(envKey, 'utf8');
-  }
-  return crypto.randomBytes(32);
+const RAW_ADMIN_SESSION_SECRET = String(process.env.ADMIN_SESSION_SECRET || '').trim();
+const HAS_PERSISTENT_SESSION_SECRET = RAW_ADMIN_SESSION_SECRET.length >= 32;
+const SESSION_SIGNING_SECRET = HAS_PERSISTENT_SESSION_SECRET
+  ? Buffer.from(RAW_ADMIN_SESSION_SECRET, 'utf8')
+  : crypto.randomBytes(32);
+
+const MIN_SESSION_TTL_MINUTES = 5;
+const MAX_SESSION_TTL_MINUTES = 120;
+const DEFAULT_SESSION_TTL_MINUTES = 30;
+const MAX_SESSION_TTL_MS = MAX_SESSION_TTL_MINUTES * 60 * 1000;
+
+const ADMIN_SESSION_TTL_MINUTES_EFFECTIVE = (() => {
+  const rawMin = parseInt(process.env.ADMIN_SESSION_TTL_MINUTES || String(DEFAULT_SESSION_TTL_MINUTES), 10);
+  return Number.isFinite(rawMin)
+    ? Math.min(Math.max(rawMin, MIN_SESSION_TTL_MINUTES), MAX_SESSION_TTL_MINUTES)
+    : DEFAULT_SESSION_TTL_MINUTES;
 })();
 
-const DEFAULT_SESSION_TTL_MS = (() => {
-  const rawMin = parseInt(process.env.ADMIN_SESSION_TTL_MINUTES || '30', 10);
-  const clampedMin = Number.isFinite(rawMin) ? Math.min(Math.max(rawMin, 5), 120) : 30;
-  return clampedMin * 60 * 1000;
-})();
+const DEFAULT_SESSION_TTL_MS = ADMIN_SESSION_TTL_MINUTES_EFFECTIVE * 60 * 1000;
+
+export function getAdminSessionTtlMinutes(): number {
+  return ADMIN_SESSION_TTL_MINUTES_EFFECTIVE;
+}
+
+export function getAdminSessionTtlMs(): number {
+  return DEFAULT_SESSION_TTL_MS;
+}
+
+export function hasPersistentSessionSecret(): boolean {
+  return HAS_PERSISTENT_SESSION_SECRET;
+}
 
 const MAX_LOCKOUT_SECONDS = 24 * 60 * 60; // 24 hours
 
@@ -309,6 +327,7 @@ export function issueAdminTwoStepSession(params: {
     JSON.stringify({
       sid: session.sid,
       uid: session.uid,
+      email: session.email,
       role: session.role,
       csrf: session.csrf,
       iat: session.iat,
@@ -358,10 +377,18 @@ export function verifyAdminTwoStepToken(
 
   const sid = String(parsed?.sid || '');
   const uid = String(parsed?.uid || '');
+  const iat = Number(parsed?.iat || 0);
   const exp = Number(parsed?.exp || 0);
+  const role = String(parsed?.role || '');
+  const csrf = String(parsed?.csrf || '');
+  const email = String(parsed?.email || '');
 
   if (!sid || !uid || !Number.isFinite(exp)) {
     return { valid: false, reason: 'INCOMPLETE_PAYLOAD' };
+  }
+
+  if (parsed?.iat !== undefined && (!Number.isFinite(iat) || iat <= 0 || exp <= iat || exp - iat > MAX_SESSION_TTL_MS)) {
+    return { valid: false, reason: 'INVALID_SESSION_WINDOW' };
   }
 
   if (revokedSessionIds.has(sid)) {
@@ -378,11 +405,37 @@ export function verifyAdminTwoStepToken(
   }
 
   const stored = activeSessions.get(sid);
-  if (!stored || stored.uid !== expectedUid || stored.exp <= nowMs) {
-    return { valid: false, reason: 'SESSION_NOT_ACTIVE' };
+  if (stored) {
+    if (stored.uid !== expectedUid || stored.exp <= nowMs) {
+      return { valid: false, reason: 'SESSION_NOT_ACTIVE' };
+    }
+    return { valid: true, session: stored };
   }
 
-  return { valid: true, session: stored };
+  // On serverless platforms (e.g. Vercel), different containers/cold starts do not share the
+  // in-memory activeSessions Map. When a persistent 32+ char ADMIN_SESSION_SECRET is configured,
+  // accept the cryptographically verified, unexpired, non-revoked, UID-matched signed token.
+  if (HAS_PERSISTENT_SESSION_SECRET && role && csrf) {
+    const reconstructed: AdminTwoStepSession = {
+      sid,
+      uid,
+      email,
+      role,
+      csrf,
+      iat: Number.isFinite(iat) && iat > 0 ? iat : nowMs,
+      exp,
+      ip: ''
+    };
+    activeSessions.set(sid, reconstructed);
+    if (activeSessions.size > 1000) {
+      for (const [oldSid, s] of activeSessions.entries()) {
+        if (s.exp <= nowMs) activeSessions.delete(oldSid);
+      }
+    }
+    return { valid: true, session: reconstructed };
+  }
+
+  return { valid: false, reason: 'SESSION_NOT_ACTIVE' };
 }
 
 export function revokeAdminTwoStepSessionById(sid: string): boolean {

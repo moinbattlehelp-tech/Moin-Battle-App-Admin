@@ -74,6 +74,7 @@ import {
   extractTwoStepSessionToken,
   setTwoStepSessionCookie,
   clearTwoStepSessionCookie,
+  getAdminSessionTtlMinutes,
   getClientIp,
   isApprovedOrigin,
   validateCsrfProtection,
@@ -2037,6 +2038,7 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
         locked: lockout.locked,
         failedAttempts: lockout.failedAttempts,
         remainingSeconds: lockout.remainingSeconds,
+        sessionTtlMinutes: getAdminSessionTtlMinutes(),
         ...(sessionCheck.valid
           ? {
               sessionToken: token,
@@ -2047,6 +2049,54 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
       });
     } catch {
       return res.status(401).json({ ok: false, verified: false, message: 'Invalid or expired Firebase ID token.' });
+    }
+  });
+
+  app.post('/api/admin/two-step/refresh', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized) {
+        const isTokenProblem =
+          verification.authFailureReason === 'TOKEN_INVALID' ||
+          verification.authFailureReason === 'MISSING_TOKEN';
+        const isBackendUnavailable =
+          verification.authFailureReason === 'FIRESTORE_QUOTA_EXCEEDED' ||
+          verification.authFailureReason === 'STAFF_LOOKUP_FAILED';
+        return res.status(isTokenProblem ? 401 : isBackendUnavailable ? 503 : 403).json({
+          ok: false,
+          verified: false,
+          errorCode: verification.authFailureReason || 'UNAUTHORIZED',
+          message: isBackendUnavailable
+            ? 'Unable to refresh session right now because Firestore is temporarily unavailable.'
+            : 'Unauthorized admin session refresh request.'
+        });
+      }
+
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification);
+      if (!verifiedSession) return;
+
+      const issued = issueAdminTwoStepSession({
+        uid: verification.uid,
+        email: verification.email,
+        role: verification.role,
+        ip: getClientIp(req)
+      });
+      setTwoStepSessionCookie(req, res, issued.token);
+
+      return res.status(200).json({
+        ok: true,
+        verified: true,
+        sessionToken: issued.token,
+        csrfToken: issued.session.csrf,
+        expiresAt: issued.session.exp,
+        sessionTtlMinutes: getAdminSessionTtlMinutes()
+      });
+    } catch {
+      return res.status(500).json({
+        ok: false,
+        verified: false,
+        message: 'Unable to refresh 2-Step Verification session right now.'
+      });
     }
   });
 

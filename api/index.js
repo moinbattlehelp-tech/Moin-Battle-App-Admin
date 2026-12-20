@@ -16,11 +16,14 @@ function isSameOrigin(origin, req) {
 
 function getSafeInitDiagnostics() {
   const sessionSecret = String(process.env.ADMIN_SESSION_SECRET || '').trim();
+  const rawTtl = parseInt(process.env.ADMIN_SESSION_TTL_MINUTES || '30', 10);
+  const sessionTtlMinutes = Number.isFinite(rawTtl) ? Math.min(Math.max(rawTtl, 5), 120) : 30;
   return {
     nodeVersion: process.version,
     runtime: process.env.VERCEL ? 'vercel-serverless' : 'node-server',
     hasAdminSessionSecret: sessionSecret.length >= 32,
     adminSessionSecretConfigured: sessionSecret.length > 0,
+    sessionTtlMinutes,
     hasFirebaseProjectId: Boolean((process.env.FIREBASE_PROJECT_ID || '').trim()),
     hasFirebaseClientEmail: Boolean((process.env.FIREBASE_CLIENT_EMAIL || '').trim()),
     hasFirebasePrivateKey: Boolean((process.env.FIREBASE_PRIVATE_KEY || '').trim()),
