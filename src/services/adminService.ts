@@ -253,6 +253,46 @@ export async function setStaffTwoStepCodeServer(targetUid: string, plainCode: st
   }
 }
 
+export interface StaffAuthRecoveryResult {
+  ok: boolean;
+  mode: 'inspect' | 'generate_reset_link';
+  emailDispatched: boolean;
+  account: {
+    uid: string;
+    email: string;
+    emailVerified: boolean;
+    disabled: boolean;
+    providers: string[];
+    hasPasswordProvider: boolean;
+    hasGoogleProvider: boolean;
+    lastSignInTime: string | null;
+  };
+  resetLink?: string;
+  message?: string;
+}
+
+export async function recoverStaffAuthAccount(
+  targetUid: string,
+  mode: 'inspect' | 'generate_reset_link'
+): Promise<StaffAuthRecoveryResult> {
+  const currentUser = requireAuthenticatedAdmin('checking staff account recovery');
+  const token = await currentUser.getIdToken();
+  const resp = await fetch(`/api/admin/staff/${encodeURIComponent(targetUid)}/auth-recovery`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildAdminApiHeaders(token, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ mode })
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data?.ok !== true) {
+    if (resp.status === 403 && data?.errorCode === 'TWO_STEP_SESSION_REQUIRED') {
+      notifyTwoStepSessionExpired();
+    }
+    throw new Error(data?.message || `Staff auth recovery request failed (HTTP ${resp.status}).`);
+  }
+  return data as StaffAuthRecoveryResult;
+}
+
 export async function bootstrapSuperAdmin(user: {
   uid: string;
   email: string;

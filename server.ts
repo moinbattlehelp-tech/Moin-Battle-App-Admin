@@ -2567,6 +2567,225 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
     }
   });
 
+  // Super-Admin-only Staff Auth Inspection & Password Reset Link Generator (never deletes/recreates UID, never fakes "Email Sent")
+  app.post('/api/admin/staff/:uid/auth-recovery', async (req: any, res) => {
+    try {
+      const verification = await verifyAdminBearerToken(req);
+      if (!verification.authorized || !verification.isSuperAdmin) {
+        return res.status(403).json({
+          ok: false,
+          errorCode: 'FORBIDDEN',
+          message: 'Only authorized Super Admins can inspect or recover staff accounts.'
+        });
+      }
+      const verifiedSession = requireVerifiedTwoStepSession(req, res, verification, {
+        financialScope: 'staff'
+      });
+      if (!verifiedSession) return;
+
+      const targetUid = String(req.params?.uid || '').trim();
+      if (!targetUid || !/^[a-zA-Z0-9_-]{4,128}$/.test(targetUid)) {
+        return res.status(400).json({
+          ok: false,
+          errorCode: 'INVALID_UID',
+          message: 'Valid target staff Firebase UID is required.'
+        });
+      }
+
+      if (AUTHORIZED_ADMINS.some((a) => a.uid === targetUid)) {
+        return res.status(403).json({
+          ok: false,
+          errorCode: 'SUPER_ADMIN_PROTECTED',
+          message: 'Super Admin accounts cannot be modified through staff recovery.'
+        });
+      }
+
+      const mode = req.body?.mode === 'generate_reset_link' ? 'generate_reset_link' : 'inspect';
+      const bearerToken = extractBearerToken(req);
+      const adminDiag = getAdminRuntimeDiagnostics();
+
+      if (adminDiag.adminCredentialsMode === 'adc_fallback_after_cert_error') {
+        const reasonTag = adminDiag.adminCredentialReason
+          ? ` [${adminDiag.adminCredentialReason}]`
+          : '';
+        return res.status(503).json({
+          ok: false,
+          errorCode: 'ADMIN_SDK_CERT_INVALID',
+          credentialReason: adminDiag.adminCredentialReason || 'cert_init_failed',
+          message: `Firebase Admin service account credentials failed to initialize in this environment${reasonTag}. Check FIREBASE_SERVICE_ACCOUNT_JSON or FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY, or inspect this UID directly in Firebase Console → Authentication → Users.`
+        });
+      }
+
+      const isAuthIamOrCredentialError = (err: any, fbCode: string): boolean => {
+        const msg = String(err?.message || '').toLowerCase();
+        return (
+          fbCode === 'auth/insufficient-permission' ||
+          fbCode === 'auth/internal-error' ||
+          fbCode.includes('credential') ||
+          msg.includes('credential') ||
+          msg.includes('permission_denied') ||
+          msg.includes('insufficient permission') ||
+          msg.includes('forbidden') ||
+          msg.includes('unable to detect a project id') ||
+          msg.includes('iam')
+        );
+      };
+
+      let userRecord;
+      try {
+        userRecord = await adminAuth.getUser(targetUid);
+      } catch (lookupErr: any) {
+        const fbCode = String(lookupErr?.code || lookupErr?.errorInfo?.code || '');
+        if (fbCode === 'auth/user-not-found') {
+          return res.status(404).json({
+            ok: false,
+            errorCode: 'AUTH_USER_NOT_FOUND',
+            message: 'No Firebase Authentication account exists for this staff UID.'
+          });
+        }
+        if (isAuthIamOrCredentialError(lookupErr, fbCode)) {
+          return res.status(503).json({
+            ok: false,
+            errorCode: 'ADMIN_SDK_IAM_REQUIRED',
+            message:
+              adminDiag.adminCredentialsMode === 'service_account'
+                ? 'Firebase Auth Admin lookup failed due to missing IAM permissions on the service account (grant Firebase Authentication Admin / roles/firebaseauth.admin), or inspect this UID in Firebase Console → Authentication → Users.'
+                : 'Firebase Admin SDK credentials with Auth Admin permission are not configured in this environment. Use your deployed Vercel Admin site with valid service account env vars, or inspect this UID in Firebase Console → Authentication → Users.'
+          });
+        }
+        console.warn('[AdminAuthRecovery] getUser failed:', {
+          targetUid,
+          code: fbCode || 'unknown',
+          credentialsMode: adminDiag.adminCredentialsMode
+        });
+        return res.status(502).json({
+          ok: false,
+          errorCode: fbCode || 'AUTH_LOOKUP_FAILED',
+          message: `Failed to inspect Firebase Authentication record (${fbCode || 'network/server error'}).`
+        });
+      }
+
+      const providers = Array.isArray(userRecord.providerData)
+        ? userRecord.providerData.map((p) => String(p.providerId || '')).filter(Boolean)
+        : [];
+      const hasPasswordProvider = providers.includes('password');
+      const hasGoogleProvider = providers.includes('google.com');
+      const targetEmail = String(userRecord.email || '').trim().toLowerCase();
+
+      const accountInfo = {
+        uid: userRecord.uid,
+        email: targetEmail,
+        emailVerified: Boolean(userRecord.emailVerified),
+        disabled: Boolean(userRecord.disabled),
+        providers,
+        hasPasswordProvider,
+        hasGoogleProvider,
+        lastSignInTime: userRecord.metadata?.lastSignInTime || null
+      };
+
+      if (mode === 'inspect') {
+        return res.status(200).json({
+          ok: true,
+          mode: 'inspect',
+          emailDispatched: false,
+          account: accountInfo
+        });
+      }
+
+      if (!targetEmail) {
+        return res.status(400).json({
+          ok: false,
+          errorCode: 'MISSING_EMAIL',
+          message: 'This Firebase Auth account does not have an email address attached.'
+        });
+      }
+      if (userRecord.disabled) {
+        return res.status(409).json({
+          ok: false,
+          errorCode: 'ACCOUNT_DISABLED',
+          message: 'This Firebase Auth account is disabled. Re-enable it before generating a password reset link.'
+        });
+      }
+
+      let resetLink = '';
+      try {
+        resetLink = await adminAuth.generatePasswordResetLink(targetEmail, {
+          url: `https://${String(firebaseConfig.authDomain || 'moinbattle.firebaseapp.com')}`
+        });
+      } catch (resetErr: any) {
+        const fbCode = String(resetErr?.code || resetErr?.errorInfo?.code || '');
+        if (fbCode === 'auth/operation-not-allowed') {
+          return res.status(400).json({
+            ok: false,
+            errorCode: 'PASSWORD_PROVIDER_DISABLED',
+            message: 'Email/Password sign-in is disabled in Firebase Console for this project.'
+          });
+        }
+        if (fbCode === 'auth/too-many-requests') {
+          return res.status(429).json({
+            ok: false,
+            errorCode: 'TOO_MANY_REQUESTS',
+            message: 'Too many password reset requests. Please wait a few minutes and try again.'
+          });
+        }
+        if (fbCode === 'auth/invalid-email' || fbCode === 'auth/user-not-found') {
+          return res.status(400).json({
+            ok: false,
+            errorCode: fbCode.toUpperCase().replace('/', '_'),
+            message: 'Firebase Authentication rejected the email address for password reset.'
+          });
+        }
+        if (isAuthIamOrCredentialError(resetErr, fbCode)) {
+          return res.status(503).json({
+            ok: false,
+            errorCode: 'ADMIN_SDK_IAM_REQUIRED',
+            message:
+              'Firebase Admin SDK credentials lack permission to generate password reset links in this environment (requires roles/firebaseauth.admin). No email was sent.'
+          });
+        }
+        console.warn('[AdminAuthRecovery] generatePasswordResetLink failed:', {
+          targetUid,
+          code: fbCode || 'unknown',
+          credentialsMode: adminDiag.adminCredentialsMode
+        });
+        return res.status(502).json({
+          ok: false,
+          errorCode: fbCode || 'RESET_LINK_FAILED',
+          message: `Failed to generate a real password reset link (${fbCode || 'server error'}). No email was sent.`
+        });
+      }
+
+      // Audit without logging the sensitive reset link itself
+      recordServerSecurityAudit({
+        adminUid: verification.uid,
+        adminEmail: verification.email,
+        action: 'ADMIN_PERMISSION_UPDATED',
+        recordId: targetUid,
+        status: 'success',
+        req,
+        detail: `Generated one-time password reset link for existing staff UID ${targetUid} (emailDispatched: false).`,
+        persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken)
+      });
+
+      return res.status(200).json({
+        ok: true,
+        mode: 'generate_reset_link',
+        emailDispatched: false,
+        account: accountInfo,
+        resetLink,
+        message: hasPasswordProvider
+          ? 'Real password reset link generated for this existing UID. No email was sent by this server — share it privately with the staff member.'
+          : 'This account is currently Google-only (no password provider linked). Opening this reset link lets the staff member set a password on the exact same UID without losing data.'
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        errorCode: 'RECOVERY_SERVER_ERROR',
+        message: err instanceof Error ? err.message : 'Unable to process staff auth recovery request.'
+      });
+    }
+  });
+
   app.get('/api/admin/security/audit-logs', async (req: any, res) => {
     try {
       const verification = await verifyAdminBearerToken(req);

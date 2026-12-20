@@ -549,12 +549,25 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       clearInMemoryAdminSession();
       setSessionExpiresAt(0);
       setIsTwoStepVerified(false);
-      try {
-        await withTimeout(signOut(auth), SIGNOUT_TIMEOUT_MS, 'Firebase sign-out');
-      } catch {
-        // ignore signout errors or timeouts
+      const isDefinitiveAuthRejection =
+        serverAuthResult?.errorCode === 'ACCOUNT_DISABLED' ||
+        (serverHttpStatus === 403 &&
+          (serverAuthResult?.errorCode === 'NOT_ALLOWLISTED' ||
+            serverAuthResult?.errorCode === 'EMAIL_NOT_VERIFIED')) ||
+        serverHttpStatus === 401 ||
+        (serverAuthResult?.authorized === true && profile?.active === false);
+
+      if (isDefinitiveAuthRejection) {
+        try {
+          await withTimeout(signOut(auth), SIGNOUT_TIMEOUT_MS, 'Firebase sign-out');
+        } catch {
+          // ignore signout errors or timeouts
+        }
+        setCurrentUser(null);
+      } else {
+        // Keep the valid Firebase Auth session intact on transient network/timeout/5xx/quota failures
+        setCurrentUser(firebaseUser);
       }
-      setCurrentUser(null);
       setAdminProfile(null);
 
       if (serverTimedOut) {
@@ -633,13 +646,10 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     } catch (err) {
       console.error('[Security] Admin verification error:', err);
       clearInMemoryAdminSession();
+      setSessionExpiresAt(0);
       setIsTwoStepVerified(false);
-      try {
-        await withTimeout(signOut(auth), SIGNOUT_TIMEOUT_MS, 'Firebase sign-out');
-      } catch {
-        // ignore signout errors or timeouts
-      }
-      setCurrentUser(null);
+      // Do not terminate a valid Firebase Auth session on transient client/network errors or timeouts
+      setCurrentUser(firebaseUser);
       setAdminProfile(null);
       const isTimeout = err instanceof Error && err.message.toLowerCase().includes('timed out');
       setAuthError(
