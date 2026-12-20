@@ -173,8 +173,13 @@ export function formatUserFacingError(err: unknown): string {
           return 'Firestore daily quota exceeded. Free-tier quota resets tomorrow at midnight Pacific time.';
         }
         if (isFirestorePermissionError(parsed.error)) {
-          return auth.currentUser
-            ? `Permission denied by Firestore rules for ${auth.currentUser.email || auth.currentUser.uid}. Ensure your Admin account is active in admins/adminUsers.`
+          const actor =
+            auth.currentUser?.email ||
+            auth.currentUser?.uid ||
+            parsed.authInfo?.email ||
+            parsed.authInfo?.userId;
+          return actor
+            ? `Permission denied by Firestore rules for ${actor}. Verify your staff account is active and has the required assigned permissions.`
             : 'Permission denied. Please login as Admin.';
         }
         return parsed.error;

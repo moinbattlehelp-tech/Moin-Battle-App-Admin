@@ -82,14 +82,83 @@ service cloud.firestore {
     }
 
     // Active staff member provisioned by a Super Admin in adminUsers/{uid} or admins/{uid}
+    function staffDocEmail(data) {
+      return ('email' in data && data.email is string && data.email.trim() != '')
+        ? data.email.trim().lower()
+        : ('userEmail' in data && data.userEmail is string && data.userEmail.trim() != '')
+          ? data.userEmail.trim().lower()
+          : ('adminEmail' in data && data.adminEmail is string && data.adminEmail.trim() != '')
+            ? data.adminEmail.trim().lower()
+            : ('staffEmail' in data && data.staffEmail is string && data.staffEmail.trim() != '')
+              ? data.staffEmail.trim().lower()
+              : '';
+    }
+
     function isStaffDocActive(data) {
       return data != null &&
         data.get('active', true) != false &&
         data.get('isActive', true) != false &&
-        !(data.get('status', 'active') is string && data.get('status', 'active').lower() in ['inactive', 'disabled', 'revoked']) &&
-        'email' in data &&
-        data.email is string &&
-        data.email.lower() == request.auth.token.email.lower();
+        !(data.get('status', 'active') is string && data.get('status', 'active').trim().lower() in ['inactive', 'disabled', 'revoked', 'blocked', 'suspended']) &&
+        staffDocEmail(data) != '' &&
+        staffDocEmail(data) == request.auth.token.email.trim().lower();
+    }
+
+    function staffHasAnyPermission(data, allowedPerms) {
+      return data != null &&
+        'permissions' in data &&
+        data.permissions is list &&
+        data.permissions.hasAny(allowedPerms);
+    }
+
+    function hasStaffPermission(allowedPerms) {
+      return isSignedIn() &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        request.auth.token.get('email_verified', false) == true &&
+        (
+          (
+            exists(/databases/$(database)/documents/adminUsers/$(request.auth.uid)) &&
+            isStaffDocActive(get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data) &&
+            staffHasAnyPermission(get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data, allowedPerms)
+          ) ||
+          (
+            exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+            isStaffDocActive(get(/databases/$(database)/documents/admins/$(request.auth.uid)).data) &&
+            staffHasAnyPermission(get(/databases/$(database)/documents/admins/$(request.auth.uid)).data, allowedPerms)
+          )
+        );
+    }
+
+    function canReadUsersCollection() {
+      return isDesignatedAdmin() || hasStaffPermission([
+        'all',
+        'manage_users', 'view_users', 'users',
+        'view_dashboard', 'dashboard',
+        'view_reports', 'manage_reports', 'reports',
+        'manage_wallets', 'wallets', 'view_ledger',
+        'manage_deposits', 'deposits',
+        'manage_withdrawals', 'withdrawals',
+        'manage_manual_upi',
+        'manage_support', 'support',
+        'manage_results',
+        'manage_leaderboard', 'leaderboard',
+        'manage_announcements', 'announcements',
+        'manage_promocodes', 'promocodes',
+        'manage_tournaments', 'tournaments',
+        'privacy_view', 'privacy_process', 'privacy_export', 'privacy_delete'
+      ]);
+    }
+
+    function canReadTransactionsCollection() {
+      return isDesignatedAdmin() || hasStaffPermission([
+        'all',
+        'manage_wallets', 'wallets', 'view_ledger',
+        'manage_users', 'view_users', 'users',
+        'view_dashboard', 'dashboard',
+        'view_reports', 'manage_reports', 'reports',
+        'manage_deposits', 'deposits',
+        'manage_withdrawals', 'withdrawals'
+      ]);
     }
 
     function isStaffAdmin() {
@@ -364,8 +433,8 @@ service cloud.firestore {
     // 2. Users & Player Profiles (users & profiles)
     // ===============================================================
     match /users/{userId} {
-      allow get: if isOwner(userId) || isAdmin();
-      allow list: if isAdmin();
+      allow get: if isOwner(userId) || canReadUsersCollection();
+      allow list: if canReadUsersCollection();
       allow create: if isAdmin() || (
         isOwner(userId) &&
         !request.resource.data.keys().hasAny(['role', 'isAdmin'])
@@ -379,15 +448,15 @@ service cloud.firestore {
       allow delete: if isAdmin();
 
       match /{subcollection}/{docId} {
-        allow read: if isOwner(userId) || isAdmin();
+        allow read: if isOwner(userId) || canReadUsersCollection();
         allow write: if isOwner(userId) || isAdmin();
       }
     }
 
     // Covers both top-level /profiles/{userId} and nested collectionGroup profiles
     match /{path=**}/profiles/{userId} {
-      allow get: if isOwner(userId) || isAdmin();
-      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow get: if isOwner(userId) || canReadUsersCollection();
+      allow list: if canReadUsersCollection() || (isSignedIn() && matchesAuthUid(resource.data));
       allow create: if isAdmin() || (
         isOwner(userId) &&
         !request.resource.data.keys().hasAny(['role', 'isAdmin'])
@@ -600,23 +669,23 @@ service cloud.firestore {
     // ===============================================================
     // Covers top-level /transactions and collectionGroup transactions
     match /{path=**}/transactions/{transactionId} {
-      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
-      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow get: if canReadTransactionsCollection() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if canReadTransactionsCollection() || (isSignedIn() && matchesAuthUid(resource.data));
       allow create: if isAdmin() || isValidUserTransactionCreate(request.resource.data);
       allow update, delete: if isAdmin();
     }
 
     match /wallet_transactions/{transactionId} {
-      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
-      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow get: if canReadTransactionsCollection() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if canReadTransactionsCollection() || (isSignedIn() && matchesAuthUid(resource.data));
       allow create: if isAdmin() || isValidUserTransactionCreate(request.resource.data);
       allow update, delete: if isAdmin();
     }
 
     // Covers top-level /walletTransactions and collectionGroup walletTransactions
     match /{path=**}/walletTransactions/{transactionId} {
-      allow get: if isAdmin() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
-      allow list: if isAdmin() || (isSignedIn() && matchesAuthUid(resource.data));
+      allow get: if canReadTransactionsCollection() || (isSignedIn() && (resource == null || matchesAuthUid(resource.data)));
+      allow list: if canReadTransactionsCollection() || (isSignedIn() && matchesAuthUid(resource.data));
       allow create: if isAdmin() || isValidUserTransactionCreate(request.resource.data);
       allow update, delete: if isAdmin();
     }

@@ -90,7 +90,7 @@ import {
   AdminNotificationAlert
 } from './types';
 import { getDocs, collection } from 'firebase/firestore';
-import { db } from './firebase/config';
+import { auth, db } from './firebase/config';
 import { Loader2, ShieldAlert, Bell, X } from 'lucide-react';
 import { MoinBattleLogo } from './components/common/MoinBattleLogo';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
@@ -191,9 +191,44 @@ const AdminPanelApp: React.FC = () => {
     }
   }, [allowedModes, allowedRoomModes, tournamentModeTab, roomModeTab]);
 
+  const USERS_READ_PERMS = React.useMemo(
+    () => [
+      'all',
+      'manage_users', 'view_users', 'users',
+      'view_dashboard', 'dashboard',
+      'view_reports', 'manage_reports', 'reports',
+      'manage_wallets', 'wallets', 'view_ledger',
+      'manage_deposits', 'deposits',
+      'manage_withdrawals', 'withdrawals',
+      'manage_manual_upi',
+      'manage_support', 'support',
+      'manage_results',
+      'manage_leaderboard', 'leaderboard',
+      'manage_announcements', 'announcements',
+      'manage_promocodes', 'promocodes',
+      'manage_tournaments', 'tournaments',
+      'privacy_view', 'privacy_process', 'privacy_export', 'privacy_delete'
+    ],
+    []
+  );
+  const TRANSACTIONS_READ_PERMS = React.useMemo(
+    () => [
+      'all',
+      'manage_wallets', 'wallets', 'view_ledger',
+      'manage_users', 'view_users', 'users',
+      'view_dashboard', 'dashboard',
+      'view_reports', 'manage_reports', 'reports',
+      'manage_deposits', 'deposits',
+      'manage_withdrawals', 'withdrawals'
+    ],
+    []
+  );
+  const canReadUsers = isSuperAdmin || USERS_READ_PERMS.some((p) => hasPermission(p));
+  const canReadTransactions = isSuperAdmin || TRANSACTIONS_READ_PERMS.some((p) => hasPermission(p));
+
   // Master Data Refresh
   const refreshAllData = useCallback(async () => {
-    if (!currentUser || !isAdmin || !isTwoStepVerified) return;
+    if (!currentUser || !isAdmin || !isTwoStepVerified || !auth.currentUser) return;
     setIsRefreshing(true);
     try {
       const [
@@ -213,9 +248,9 @@ const AdminPanelApp: React.FC = () => {
         wal,
         regs
       ] = await Promise.allSettled([
-        fetchUsersList(),
+        canReadUsers ? fetchUsersList() : Promise.resolve<UserProfile[]>([]),
         fetchTournaments(),
-        fetchTransactions(),
+        canReadTransactions ? fetchTransactions() : Promise.resolve<Transaction[]>([]),
         fetchDeposits(),
         fetchWithdrawals(),
         fetchPaymentOrders(),
@@ -229,6 +264,9 @@ const AdminPanelApp: React.FC = () => {
         fetchAllWallets(),
         fetchRecentRegistrations(120)
       ]);
+
+      // Avoid showing false sync warnings if the user signed out while reads were in flight
+      if (!auth.currentUser) return;
 
       const failedModules: string[] = [];
       const trackResult = <T,>(
@@ -267,28 +305,30 @@ const AdminPanelApp: React.FC = () => {
         setGlobalSyncError(null);
       }
 
-      // Admins list
-      try {
-        const snap = await getDocs(collection(db, 'admins'));
-        setAdminsList(snap.docs.map(d => {
-          const data = d.data();
-          return {
-            uid: d.id || data.uid,
-            email: data.email || '',
-            name: data.name || data.displayName || data.fullName || (data.email ? data.email.split('@')[0] : 'Admin Staff'),
-            role: data.role || 'tournament_manager',
-            permissions: Array.isArray(data.permissions) ? data.permissions : ['all'],
-            createdAt: data.createdAt || new Date().toISOString(),
-            ...data,
-          } as AdminUser;
-        }));
-      } catch (e) {
-        console.warn('Admins list read error:', e);
+      // Admins list is Super Admin only per Firestore Security Rules (allow list: if isDesignatedAdmin())
+      if (isSuperAdmin) {
+        try {
+          const snap = await getDocs(collection(db, 'admins'));
+          setAdminsList(snap.docs.map(d => {
+            const data = d.data();
+            return {
+              uid: d.id || data.uid,
+              email: data.email || '',
+              name: data.name || data.displayName || data.fullName || (data.email ? data.email.split('@')[0] : 'Admin Staff'),
+              role: data.role || 'tournament_manager',
+              permissions: Array.isArray(data.permissions) ? data.permissions : ['all'],
+              createdAt: data.createdAt || new Date().toISOString(),
+              ...data,
+            } as AdminUser;
+          }));
+        } catch (e) {
+          console.warn('Admins list read error:', e);
+        }
       }
     } finally {
       setIsRefreshing(false);
     }
-  }, [currentUser, isAdmin, isTwoStepVerified]);
+  }, [currentUser, isAdmin, isSuperAdmin, isTwoStepVerified, canReadUsers, canReadTransactions]);
 
   useEffect(() => {
     if (!currentUser || !isAdmin || !isTwoStepVerified) return;
@@ -455,36 +495,38 @@ const AdminPanelApp: React.FC = () => {
       }
     );
 
-    // Live Firestore onSnapshot synchronization for Real Players (users collection)
-    const unsubscribeUsers = subscribeToUsers(
-      (liveUsers) => {
-        setUsers((prev) => {
-          const prevById = new Map<string, UserProfile>();
-          prev.forEach((p) => {
-            const key = p.uid || p.id;
-            if (key) prevById.set(key, p);
-          });
-          return (liveUsers || []).map((lu) => {
-            const key = lu.uid || lu.id || '';
-            const existing = key ? prevById.get(key) : undefined;
-            if (!existing) return lu;
-            return {
-              ...existing,
-              ...lu,
-              freeFireName: lu.freeFireName || existing.freeFireName,
-              ffName: lu.ffName || existing.ffName,
-              freeFireUid: lu.freeFireUid || existing.freeFireUid,
-              ffUid: lu.ffUid || existing.ffUid,
-              phone: lu.phone || existing.phone,
-              email: lu.email || existing.email
-            };
-          });
-        });
-      },
-      (error) => {
-        console.warn('Real-time users sync error:', error);
-      }
-    );
+    // Live Firestore onSnapshot synchronization for Real Players (users collection) — permission-scoped
+    const unsubscribeUsers = canReadUsers
+      ? subscribeToUsers(
+          (liveUsers) => {
+            setUsers((prev) => {
+              const prevById = new Map<string, UserProfile>();
+              prev.forEach((p) => {
+                const key = p.uid || p.id;
+                if (key) prevById.set(key, p);
+              });
+              return (liveUsers || []).map((lu) => {
+                const key = lu.uid || lu.id || '';
+                const existing = key ? prevById.get(key) : undefined;
+                if (!existing) return lu;
+                return {
+                  ...existing,
+                  ...lu,
+                  freeFireName: lu.freeFireName || existing.freeFireName,
+                  ffName: lu.ffName || existing.ffName,
+                  freeFireUid: lu.freeFireUid || existing.freeFireUid,
+                  ffUid: lu.ffUid || existing.ffUid,
+                  phone: lu.phone || existing.phone,
+                  email: lu.email || existing.email
+                };
+              });
+            });
+          },
+          (error) => {
+            console.warn('Real-time users sync error:', error);
+          }
+        )
+      : () => {};
 
     // Live Firestore onSnapshot synchronization for DPDP Pending Data Requests badge
     const unsubscribeDataRequests = subscribeToDataRequests(
