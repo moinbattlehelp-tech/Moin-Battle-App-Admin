@@ -81,9 +81,37 @@ service cloud.firestore {
       return isPrimaryAdmin() || isSecondaryAdmin();
     }
 
-    // Reusable helper: checks if the current user is one of the two exact authorized Admins
+    // Active staff member provisioned by a Super Admin in adminUsers/{uid} or admins/{uid}
+    function isStaffDocActive(data) {
+      return data != null &&
+        data.get('active', true) != false &&
+        data.get('isActive', true) != false &&
+        !(data.get('status', 'active') is string && data.get('status', 'active').lower() in ['inactive', 'disabled', 'revoked']) &&
+        'email' in data &&
+        data.email is string &&
+        data.email.lower() == request.auth.token.email.lower();
+    }
+
+    function isStaffAdmin() {
+      return isSignedIn() &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        request.auth.token.get('email_verified', false) == true &&
+        (
+          (
+            exists(/databases/$(database)/documents/adminUsers/$(request.auth.uid)) &&
+            isStaffDocActive(get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data)
+          ) ||
+          (
+            exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+            isStaffDocActive(get(/databases/$(database)/documents/admins/$(request.auth.uid)).data)
+          )
+        );
+    }
+
+    // Reusable helper: checks if the current user is one of the two Super Admins OR an active provisioned staff admin
     function isAdmin() {
-      return isDesignatedAdmin();
+      return isDesignatedAdmin() || isStaffAdmin();
     }
 
     function isSuperAdmin() {
@@ -307,10 +335,12 @@ service cloud.firestore {
     // 1. Admin RBAC Collections (adminUsers & admins)
     // ===============================================================
     match /adminUsers/{adminId} {
-      allow get, list: if isAdmin();
+      allow get: if isDesignatedAdmin() || isOwner(adminId);
+      allow list: if isDesignatedAdmin();
       allow create, update: if isSuperAdmin() && (
         adminId == 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82' ||
-        adminId == 'gVAbMBMPTDTVBdcCNOSxNnsNe'
+        adminId == 'gVAbMBMPTDTVBdcCNOSxNnsNe' ||
+        request.resource.data.get('role', 'staff') != 'super_admin'
       );
       allow delete: if isSuperAdmin() &&
         adminId != 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82' &&
@@ -318,10 +348,12 @@ service cloud.firestore {
     }
 
     match /admins/{adminId} {
-      allow get, list: if isAdmin();
+      allow get: if isDesignatedAdmin() || isOwner(adminId);
+      allow list: if isDesignatedAdmin();
       allow create, update: if isSuperAdmin() && (
         adminId == 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82' ||
-        adminId == 'gVAbMBMPTDTVBdcCNOSxNnsNe'
+        adminId == 'gVAbMBMPTDTVBdcCNOSxNnsNe' ||
+        request.resource.data.get('role', 'staff') != 'super_admin'
       );
       allow delete: if isSuperAdmin() &&
         adminId != 'I0ZkTa5p4cgCTzpOV1tOyHLdVm82' &&

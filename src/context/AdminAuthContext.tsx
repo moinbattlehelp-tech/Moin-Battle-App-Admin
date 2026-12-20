@@ -241,8 +241,8 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     );
     const isDesignatedSuperAdmin = Boolean(authorizedEntry);
 
-    // Reject every Google account outside the exact two authorized UID + verified email pairs
-    if (!authorizedEntry) {
+    // Reject unverified Google emails before calling the backend verification endpoint
+    if (!firebaseUser.email || firebaseUser.emailVerified !== true) {
       clearInMemoryAdminSession();
       setIsTwoStepVerified(false);
       try {
@@ -255,7 +255,7 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setIsLoading(false);
       const attemptedEmail = firebaseUser.email ? ` (${firebaseUser.email})` : '';
       console.warn(
-        `[Security] Unauthorized Google login attempt blocked: ${firebaseUser.email} (UID: ${firebaseUser.uid}, verified: ${firebaseUser.emailVerified})`
+        `[Security] Unverified Google login attempt blocked: ${firebaseUser.email} (UID: ${firebaseUser.uid}, verified: ${firebaseUser.emailVerified})`
       );
       setAuthError(
         `Access Denied. This Google account${attemptedEmail} is not authorized to access the Moin Battle Admin Panel.`
@@ -369,7 +369,7 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           console.warn('[Security] Non-fatal warning reading admin profile:', readErr);
         }
 
-        if (isDesignatedSuperAdmin) {
+        if (isDesignatedSuperAdmin && authorizedEntry) {
           try {
             const synced = await withTimeout(
               bootstrapSuperAdmin({
@@ -390,14 +390,34 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           }
         }
 
-        if (!profile || (isDesignatedSuperAdmin && serverAuthResult.isSuperAdmin && profile.active === false)) {
+        if (isDesignatedSuperAdmin && authorizedEntry) {
+          if (!profile || (serverAuthResult.isSuperAdmin && profile.active === false)) {
+            profile = {
+              uid: authorizedEntry.uid,
+              email: authorizedEntry.email,
+              name: serverAuthResult.name || firebaseUser.displayName || profile?.name || authorizedEntry.label,
+              role: 'super_admin',
+              active: true,
+              permissions: Array.isArray(serverAuthResult.permissions) ? serverAuthResult.permissions : ['all'],
+              createdAt: profile?.createdAt || new Date().toISOString()
+            };
+          }
+        } else {
+          // Provisioned staff profile: strictly enforce server-verified role & permissions (never escalate to super_admin)
+          const serverRole = serverAuthResult.role === 'admin' ? 'admin' : 'staff';
+          const serverPermissions = Array.isArray(serverAuthResult.permissions)
+            ? serverAuthResult.permissions
+            : Array.isArray(profile?.permissions)
+              ? profile.permissions
+              : [];
           profile = {
-            uid: authorizedEntry.uid,
-            email: authorizedEntry.email,
-            name: serverAuthResult.name || firebaseUser.displayName || profile?.name || authorizedEntry.label,
-            role: 'super_admin',
-            active: true,
-            permissions: Array.isArray(serverAuthResult.permissions) ? serverAuthResult.permissions : ['all'],
+            ...(profile || {}),
+            uid: firebaseUser.uid,
+            email: (firebaseUser.email || profile?.email || '').toLowerCase(),
+            name: serverAuthResult.name || profile?.name || firebaseUser.displayName || 'Staff Member',
+            role: serverRole as AdminRole,
+            active: profile ? profile.active !== false : true,
+            permissions: serverPermissions,
             createdAt: profile?.createdAt || new Date().toISOString()
           };
         }
@@ -785,11 +805,11 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const hasPermission = (permission: string): boolean => {
     if (!adminProfile || !currentUser || !isTwoStepVerified) return false;
     if (adminProfile.active === false) return false;
-    if (!isAllowlistedSuperAdminIdentity(currentUser.email, currentUser.uid, currentUser.emailVerified)) {
-      return false;
+    if (isAllowlistedSuperAdminIdentity(currentUser.email, currentUser.uid, currentUser.emailVerified)) {
+      return true;
     }
-    return true;
-    void permission;
+    const perms = Array.isArray(adminProfile.permissions) ? adminProfile.permissions : [];
+    return perms.includes('all') || perms.includes(permission);
   };
 
   const refreshProfile = async () => {
@@ -802,7 +822,7 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     currentUser &&
     adminProfile &&
     adminProfile.active !== false &&
-    isAllowlistedSuperAdminIdentity(currentUser.email, currentUser.uid, currentUser.emailVerified)
+    currentUser.emailVerified === true
   );
 
   const isSuperAdmin = Boolean(

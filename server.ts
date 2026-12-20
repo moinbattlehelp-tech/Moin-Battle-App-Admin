@@ -178,6 +178,96 @@ function fromRestDocServer(docJson: any): Record<string, any> | null {
 // Circuit-breaker: once adminDb fails with PERMISSION_DENIED in preview, skip gRPC immediately
 let adminSdkServerDisabled = false;
 
+type DetailedDocReadResult = {
+  status: 'found' | 'not_found' | 'quota_exceeded' | 'permission_denied' | 'error';
+  data: Record<string, any> | null;
+  httpStatus?: number;
+  errorCode?: string;
+};
+
+function classifyAdminSdkError(err: unknown): DetailedDocReadResult['status'] {
+  const code = (err as { code?: unknown })?.code;
+  const msg = err instanceof Error ? err.message : String(err || '');
+  if (code === 8 || code === 'resource-exhausted' || /RESOURCE_EXHAUSTED|Quota exceeded/i.test(msg)) {
+    return 'quota_exceeded';
+  }
+  if (code === 7 || code === 'permission-denied' || /PERMISSION_DENIED/i.test(msg)) {
+    return 'permission_denied';
+  }
+  return 'error';
+}
+
+async function readDocDetailedWithAdminOrToken(
+  colPath: string,
+  docId: string,
+  bearerToken?: string
+): Promise<DetailedDocReadResult> {
+  const canUseServiceAccount =
+    getAdminRuntimeDiagnostics().adminCredentialsMode === 'service_account' &&
+    !adminSdkServerDisabled;
+
+  if (canUseServiceAccount) {
+    try {
+      const snap = await adminDb.doc(`${colPath}/${docId}`).get();
+      return snap.exists
+        ? { status: 'found', data: snap.data() || null }
+        : { status: 'not_found', data: null };
+    } catch (err) {
+      const status = classifyAdminSdkError(err);
+      if (status === 'quota_exceeded') {
+        return { status: 'quota_exceeded', data: null, errorCode: 'RESOURCE_EXHAUSTED' };
+      }
+      if (status === 'permission_denied') {
+        adminSdkServerDisabled = true;
+      }
+      // Fall through to caller bearer token REST lookup if available
+      if (!bearerToken) {
+        return {
+          status,
+          data: null,
+          errorCode: err instanceof Error ? err.name : 'ADMIN_SDK_ERROR'
+        };
+      }
+    }
+  }
+
+  if (!bearerToken) {
+    return { status: 'error', data: null, errorCode: 'NO_CREDENTIALS' };
+  }
+
+  try {
+    const encodedPath = `${colPath}/${docId}`
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    const resp = await fetch(`${FIRESTORE_REST_BASE_SERVER}/${encodedPath}`, {
+      headers: { Authorization: `Bearer ${bearerToken}`, Accept: 'application/json' },
+      signal: AbortSignal.timeout(5000)
+    });
+    if (resp.status === 404) {
+      return { status: 'not_found', data: null, httpStatus: 404 };
+    }
+    if (resp.status === 429) {
+      return { status: 'quota_exceeded', data: null, httpStatus: 429, errorCode: 'HTTP_429' };
+    }
+    if (resp.status === 403) {
+      return { status: 'permission_denied', data: null, httpStatus: 403, errorCode: 'HTTP_403' };
+    }
+    if (!resp.ok) {
+      return { status: 'error', data: null, httpStatus: resp.status, errorCode: `HTTP_${resp.status}` };
+    }
+    const json = await resp.json();
+    return { status: 'found', data: fromRestDocServer(json), httpStatus: 200 };
+  } catch (err) {
+    const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    return {
+      status: 'error',
+      data: null,
+      errorCode: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR'
+    };
+  }
+}
+
 async function readDocWithAdminOrToken(
   colPath: string,
   docId: string,
@@ -337,7 +427,13 @@ async function verifyAdminBearerToken(req: any): Promise<{
   adminTier?: 'primary' | 'secondary';
   permissions: string[];
   authTime?: number;
-  authFailureReason?: 'MISSING_TOKEN' | 'TOKEN_INVALID' | 'ACCOUNT_DISABLED' | 'NOT_ALLOWLISTED';
+  authFailureReason?:
+    | 'MISSING_TOKEN'
+    | 'TOKEN_INVALID'
+    | 'ACCOUNT_DISABLED'
+    | 'NOT_ALLOWLISTED'
+    | 'FIRESTORE_QUOTA_EXCEEDED'
+    | 'STAFF_LOOKUP_FAILED';
 }> {
   const authHeader = String(req.headers?.authorization || '');
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -380,7 +476,7 @@ async function verifyAdminBearerToken(req: any): Promise<{
 
   const matchedAdmin = getAuthorizedAdminEntry(uid, email, emailVerified);
 
-  // Strict authorization: ONLY the exact Primary Admin and Secondary Admin UID + verified email pairs are authorized
+  // 1. Strict Super Admin authorization: ONLY the exact Primary Admin and Secondary Admin UID + verified email pairs
   if (matchedAdmin) {
     return {
       authorized: true,
@@ -393,6 +489,211 @@ async function verifyAdminBearerToken(req: any): Promise<{
       permissions: ['all'],
       authTime
     };
+  }
+
+  // 2. Provisioned Staff authorization: must have verified Google email AND matching active record in adminUsers/{uid} or admins/{uid}
+  if (uid && email && emailVerified) {
+    try {
+      const [adminUserRes, legacyAdminRes] = await Promise.all([
+        readDocDetailedWithAdminOrToken('adminUsers', uid, token),
+        readDocDetailedWithAdminOrToken('admins', uid, token)
+      ]);
+
+      let adminUserDoc = adminUserRes.status === 'found' ? adminUserRes.data : null;
+      let legacyAdminDoc = legacyAdminRes.status === 'found' ? legacyAdminRes.data : null;
+      let uidQueryUsed = false;
+
+      // Fallback when service-account Admin SDK is active and staff doc was saved under a custom ID (e.g. staffId)
+      const canQueryByField =
+        !adminUserDoc &&
+        !legacyAdminDoc &&
+        adminUserRes.status === 'not_found' &&
+        legacyAdminRes.status === 'not_found' &&
+        getAdminRuntimeDiagnostics().adminCredentialsMode === 'service_account' &&
+        !adminSdkServerDisabled;
+
+      if (canQueryByField) {
+        uidQueryUsed = true;
+        try {
+          const [q1, q2] = await Promise.all([
+            adminDb.collection('adminUsers').where('uid', '==', uid).limit(1).get(),
+            adminDb.collection('admins').where('uid', '==', uid).limit(1).get()
+          ]);
+          if (!q1.empty) adminUserDoc = q1.docs[0].data() || null;
+          if (!q2.empty) legacyAdminDoc = q2.docs[0].data() || null;
+        } catch (qErr) {
+          const qStatus = classifyAdminSdkError(qErr);
+          console.warn('[AdminAuth] Staff field query warning:', { uid, qStatus });
+          if (qStatus === 'quota_exceeded') {
+            return {
+              authorized: false,
+              isSuperAdmin: false,
+              uid,
+              email,
+              name,
+              role: '',
+              permissions: [],
+              authTime,
+              authFailureReason: 'FIRESTORE_QUOTA_EXCEEDED'
+            };
+          }
+        }
+      }
+
+      const pickEmail = (d: Record<string, any> | null): string => {
+        if (!d) return '';
+        for (const k of ['email', 'userEmail', 'adminEmail', 'staffEmail']) {
+          const v = String(d[k] || '').trim().toLowerCase();
+          if (v) return v;
+        }
+        return '';
+      };
+
+      const isDocDisabled = (d: Record<string, any> | null): boolean => {
+        if (!d) return false;
+        const status = String(d.status || 'active').trim().toLowerCase();
+        return (
+          d.active === false ||
+          d.isActive === false ||
+          ['inactive', 'disabled', 'revoked', 'blocked', 'suspended'].includes(status)
+        );
+      };
+
+      const adminUserEmail = pickEmail(adminUserDoc);
+      const legacyAdminEmail = pickEmail(legacyAdminDoc);
+      const matchedDoc =
+        (adminUserDoc && adminUserEmail === email ? adminUserDoc : null) ||
+        (legacyAdminDoc && legacyAdminEmail === email ? legacyAdminDoc : null);
+
+      const emailMatches = Boolean(matchedDoc);
+      const isDisabled = isDocDisabled(adminUserDoc) || isDocDisabled(legacyAdminDoc);
+
+      if (matchedDoc) {
+        if (isDisabled) {
+          console.warn('[AdminAuth] Staff login blocked (disabled):', {
+            uid,
+            emailVerified,
+            adminUsersStatus: adminUserRes.status,
+            adminsStatus: legacyAdminRes.status,
+            uidQueryUsed
+          });
+          return {
+            authorized: false,
+            isSuperAdmin: false,
+            uid,
+            email,
+            name: String(matchedDoc.name || matchedDoc.displayName || name),
+            role: '',
+            permissions: [],
+            authTime,
+            authFailureReason: 'ACCOUNT_DISABLED'
+          };
+        }
+
+        const mergedPerms = new Set<string>();
+        for (const d of [adminUserDoc, legacyAdminDoc]) {
+          if (d && pickEmail(d) === email && Array.isArray(d.permissions)) {
+            d.permissions.forEach((p: unknown) => {
+              if (typeof p === 'string' && p.trim().length > 0) {
+                mergedPerms.add(p.trim());
+              }
+            });
+          }
+        }
+        const rawRole = String(matchedDoc.role || 'staff').trim().toLowerCase();
+        const safeRole = rawRole === 'admin' ? 'admin' : 'staff';
+
+        console.log('[AdminAuth] Staff login authorized:', {
+          uid,
+          role: safeRole,
+          permissionsCount: mergedPerms.size,
+          adminUsersStatus: adminUserRes.status,
+          adminsStatus: legacyAdminRes.status,
+          uidQueryUsed
+        });
+
+        return {
+          authorized: true,
+          isSuperAdmin: false,
+          uid,
+          email,
+          name: String(matchedDoc.name || matchedDoc.displayName || name),
+          role: safeRole,
+          permissions: Array.from(mergedPerms),
+          authTime
+        };
+      }
+
+      const sawQuota =
+        adminUserRes.status === 'quota_exceeded' || legacyAdminRes.status === 'quota_exceeded';
+      const sawLookupFailure =
+        adminUserRes.status === 'error' ||
+        legacyAdminRes.status === 'error' ||
+        adminUserRes.status === 'permission_denied' ||
+        legacyAdminRes.status === 'permission_denied';
+
+      console.warn('[AdminAuth] Staff lookup did not authorize:', {
+        uid,
+        emailVerified,
+        adminUsersStatus: adminUserRes.status,
+        adminsStatus: legacyAdminRes.status,
+        adminUsersHttp: adminUserRes.httpStatus || null,
+        adminsHttp: legacyAdminRes.httpStatus || null,
+        uidQueryUsed,
+        emailMatches,
+        sawQuota,
+        sawLookupFailure
+      });
+
+      if (sawQuota) {
+        return {
+          authorized: false,
+          isSuperAdmin: false,
+          uid,
+          email,
+          name,
+          role: '',
+          permissions: [],
+          authTime,
+          authFailureReason: 'FIRESTORE_QUOTA_EXCEEDED'
+        };
+      }
+      if (sawLookupFailure) {
+        return {
+          authorized: false,
+          isSuperAdmin: false,
+          uid,
+          email,
+          name,
+          role: '',
+          permissions: [],
+          authTime,
+          authFailureReason: 'STAFF_LOOKUP_FAILED'
+        };
+      }
+    } catch (staffErr) {
+      console.warn(
+        '[AdminAuth] Staff directory lookup exception:',
+        staffErr instanceof Error ? staffErr.message : String(staffErr)
+      );
+      return {
+        authorized: false,
+        isSuperAdmin: false,
+        uid,
+        email,
+        name,
+        role: '',
+        permissions: [],
+        authTime,
+        authFailureReason: 'STAFF_LOOKUP_FAILED'
+      };
+    }
+  } else {
+    console.warn('[AdminAuth] Non-super-admin identity missing verified email:', {
+      uidPresent: Boolean(uid),
+      emailPresent: Boolean(email),
+      emailVerified
+    });
   }
 
   return {
@@ -1476,6 +1777,22 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
             authorized: false,
             errorCode: verification.authFailureReason,
             message: 'Session token could not be verified or has expired. Please try signing in again.'
+          });
+        }
+        if (verification.authFailureReason === 'FIRESTORE_QUOTA_EXCEEDED') {
+          return res.status(503).json({
+            authorized: false,
+            errorCode: 'FIRESTORE_QUOTA_EXCEEDED',
+            message:
+              'Firestore daily quota has been exceeded, so your staff account cannot be verified right now. Please try again after quota reset or upgrade the Firebase plan.'
+          });
+        }
+        if (verification.authFailureReason === 'STAFF_LOOKUP_FAILED') {
+          return res.status(503).json({
+            authorized: false,
+            errorCode: 'STAFF_LOOKUP_FAILED',
+            message:
+              'Unable to verify your staff account from Firestore right now. Please try again shortly.'
           });
         }
         console.warn(
