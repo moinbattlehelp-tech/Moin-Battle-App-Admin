@@ -417,6 +417,78 @@ async function queryCollectionByUserIdServer(
   return results;
 }
 
+type CachedStaffVerification =
+  | {
+      status: 'found';
+      email: string;
+      name: string;
+      role: 'admin' | 'staff';
+      permissions: string[];
+      isDisabled: boolean;
+      staffDoc: Record<string, any>;
+      expiresAtMs: number;
+    }
+  | {
+      status: 'not_found';
+      email: string;
+      expiresAtMs: number;
+    };
+
+const STAFF_CACHE_FOUND_TTL_MS = 30_000;
+const STAFF_CACHE_NOT_FOUND_TTL_MS = 15_000;
+const MISSING_TWO_STEP_SECRET_TTL_MS = 30_000;
+const MAX_AUTH_CACHE_ENTRIES = 500;
+
+const staffVerificationCache = new Map<string, CachedStaffVerification>();
+const missingTwoStepSecretCache = new Map<string, number>();
+
+function pruneMapIfLarge<T>(map: Map<string, T>, isExpired: (v: T, now: number) => boolean) {
+  if (map.size <= MAX_AUTH_CACHE_ENTRIES) return;
+  const now = Date.now();
+  for (const [k, v] of map.entries()) {
+    if (isExpired(v, now)) map.delete(k);
+  }
+  if (map.size > MAX_AUTH_CACHE_ENTRIES) {
+    const excess = map.size - MAX_AUTH_CACHE_ENTRIES;
+    let removed = 0;
+    for (const k of map.keys()) {
+      map.delete(k);
+      if (++removed >= excess) break;
+    }
+  }
+}
+
+function getCachedStaffVerification(uid: string, email: string): CachedStaffVerification | null {
+  const entry = staffVerificationCache.get(uid);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAtMs) {
+    staffVerificationCache.delete(uid);
+    return null;
+  }
+  if (entry.email !== email) return null;
+  return entry;
+}
+
+function setCachedStaffVerification(uid: string, entry: CachedStaffVerification) {
+  staffVerificationCache.set(uid, entry);
+  pruneMapIfLarge(staffVerificationCache, (v, now) => now > v.expiresAtMs);
+}
+
+function isTwoStepSecretMissingCached(key: string): boolean {
+  const expiresAt = missingTwoStepSecretCache.get(key);
+  if (!expiresAt) return false;
+  if (Date.now() > expiresAt) {
+    missingTwoStepSecretCache.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function setTwoStepSecretMissingCached(key: string) {
+  missingTwoStepSecretCache.set(key, Date.now() + MISSING_TWO_STEP_SECRET_TTL_MS);
+  pruneMapIfLarge(missingTwoStepSecretCache, (expiresAt, now) => now > expiresAt);
+}
+
 async function verifyAdminBearerToken(req: any): Promise<{
   authorized: boolean;
   isSuperAdmin: boolean;
@@ -427,6 +499,7 @@ async function verifyAdminBearerToken(req: any): Promise<{
   adminTier?: 'primary' | 'secondary';
   permissions: string[];
   authTime?: number;
+  staffDoc?: Record<string, any> | null;
   authFailureReason?:
     | 'MISSING_TOKEN'
     | 'TOKEN_INVALID'
@@ -491,55 +564,50 @@ async function verifyAdminBearerToken(req: any): Promise<{
     };
   }
 
-  // 2. Provisioned Staff authorization: must have verified Google email AND matching active record in adminUsers/{uid} or admins/{uid}
+  // 2. Provisioned Staff authorization: must have verified Google email AND matching active record in adminUsers/{uid} (or admins/{uid} only if not found)
   if (uid && email && emailVerified) {
-    try {
-      const [adminUserRes, legacyAdminRes] = await Promise.all([
-        readDocDetailedWithAdminOrToken('adminUsers', uid, token),
-        readDocDetailedWithAdminOrToken('admins', uid, token)
-      ]);
-
-      let adminUserDoc = adminUserRes.status === 'found' ? adminUserRes.data : null;
-      let legacyAdminDoc = legacyAdminRes.status === 'found' ? legacyAdminRes.data : null;
-      let uidQueryUsed = false;
-
-      // Fallback when service-account Admin SDK is active and staff doc was saved under a custom ID (e.g. staffId)
-      const canQueryByField =
-        !adminUserDoc &&
-        !legacyAdminDoc &&
-        adminUserRes.status === 'not_found' &&
-        legacyAdminRes.status === 'not_found' &&
-        getAdminRuntimeDiagnostics().adminCredentialsMode === 'service_account' &&
-        !adminSdkServerDisabled;
-
-      if (canQueryByField) {
-        uidQueryUsed = true;
-        try {
-          const [q1, q2] = await Promise.all([
-            adminDb.collection('adminUsers').where('uid', '==', uid).limit(1).get(),
-            adminDb.collection('admins').where('uid', '==', uid).limit(1).get()
-          ]);
-          if (!q1.empty) adminUserDoc = q1.docs[0].data() || null;
-          if (!q2.empty) legacyAdminDoc = q2.docs[0].data() || null;
-        } catch (qErr) {
-          const qStatus = classifyAdminSdkError(qErr);
-          console.warn('[AdminAuth] Staff field query warning:', { uid, qStatus });
-          if (qStatus === 'quota_exceeded') {
-            return {
-              authorized: false,
-              isSuperAdmin: false,
-              uid,
-              email,
-              name,
-              role: '',
-              permissions: [],
-              authTime,
-              authFailureReason: 'FIRESTORE_QUOTA_EXCEEDED'
-            };
-          }
-        }
+    const cached = getCachedStaffVerification(uid, email);
+    if (cached) {
+      if (cached.status === 'not_found') {
+        return {
+          authorized: false,
+          isSuperAdmin: false,
+          uid,
+          email,
+          name,
+          role: '',
+          permissions: [],
+          authTime,
+          authFailureReason: 'NOT_ALLOWLISTED'
+        };
       }
+      if (cached.isDisabled) {
+        return {
+          authorized: false,
+          isSuperAdmin: false,
+          uid,
+          email,
+          name: cached.name || name,
+          role: '',
+          permissions: [],
+          authTime,
+          authFailureReason: 'ACCOUNT_DISABLED'
+        };
+      }
+      return {
+        authorized: true,
+        isSuperAdmin: false,
+        uid,
+        email,
+        name: cached.name || name,
+        role: cached.role,
+        permissions: [...cached.permissions],
+        authTime,
+        staffDoc: cached.staffDoc
+      };
+    }
 
+    try {
       const pickEmail = (d: Record<string, any> | null): string => {
         if (!d) return '';
         for (const k of ['email', 'userEmail', 'adminEmail', 'staffEmail']) {
@@ -559,57 +627,59 @@ async function verifyAdminBearerToken(req: any): Promise<{
         );
       };
 
-      const adminUserEmail = pickEmail(adminUserDoc);
-      const legacyAdminEmail = pickEmail(legacyAdminDoc);
-      const matchedDoc =
-        (adminUserDoc && adminUserEmail === email ? adminUserDoc : null) ||
-        (legacyAdminDoc && legacyAdminEmail === email ? legacyAdminDoc : null);
+      const authorizeOrRejectDoc = (
+        doc: Record<string, any>,
+        sourceCollection: 'adminUsers' | 'admins'
+      ) => {
+        const disabled = isDocDisabled(doc);
+        const resolvedName = String(doc.name || doc.displayName || name);
+        const perms = new Set<string>();
+        if (Array.isArray(doc.permissions)) {
+          doc.permissions.forEach((p: unknown) => {
+            if (typeof p === 'string' && p.trim().length > 0) {
+              perms.add(p.trim());
+            }
+          });
+        }
+        const rawRole = String(doc.role || 'staff').trim().toLowerCase();
+        const safeRole: 'admin' | 'staff' = rawRole === 'admin' ? 'admin' : 'staff';
+        const permList = Array.from(perms);
 
-      const emailMatches = Boolean(matchedDoc);
-      const isDisabled = isDocDisabled(adminUserDoc) || isDocDisabled(legacyAdminDoc);
+        setCachedStaffVerification(uid, {
+          status: 'found',
+          email,
+          name: resolvedName,
+          role: safeRole,
+          permissions: permList,
+          isDisabled: disabled,
+          staffDoc: doc,
+          expiresAtMs: Date.now() + STAFF_CACHE_FOUND_TTL_MS
+        });
 
-      if (matchedDoc) {
-        if (isDisabled) {
+        if (disabled) {
           console.warn('[AdminAuth] Staff login blocked (disabled):', {
             uid,
             emailVerified,
-            adminUsersStatus: adminUserRes.status,
-            adminsStatus: legacyAdminRes.status,
-            uidQueryUsed
+            sourceCollection
           });
           return {
             authorized: false,
             isSuperAdmin: false,
             uid,
             email,
-            name: String(matchedDoc.name || matchedDoc.displayName || name),
+            name: resolvedName,
             role: '',
             permissions: [],
             authTime,
-            authFailureReason: 'ACCOUNT_DISABLED'
+            authFailureReason: 'ACCOUNT_DISABLED' as const
           };
         }
-
-        const mergedPerms = new Set<string>();
-        for (const d of [adminUserDoc, legacyAdminDoc]) {
-          if (d && pickEmail(d) === email && Array.isArray(d.permissions)) {
-            d.permissions.forEach((p: unknown) => {
-              if (typeof p === 'string' && p.trim().length > 0) {
-                mergedPerms.add(p.trim());
-              }
-            });
-          }
-        }
-        const rawRole = String(matchedDoc.role || 'staff').trim().toLowerCase();
-        const safeRole = rawRole === 'admin' ? 'admin' : 'staff';
 
         console.log('[AdminAuth] Staff login authorized:', {
           uid,
           role: safeRole,
-          permissionsCount: mergedPerms.size,
-          adminUsersStatus: adminUserRes.status,
-          adminsStatus: legacyAdminRes.status,
-          uidQueryUsed
+          permissionsCount: permList.length,
+          sourceCollection
         });
 
         return {
@@ -617,15 +687,58 @@ async function verifyAdminBearerToken(req: any): Promise<{
           isSuperAdmin: false,
           uid,
           email,
-          name: String(matchedDoc.name || matchedDoc.displayName || name),
+          name: resolvedName,
           role: safeRole,
-          permissions: Array.from(mergedPerms),
-          authTime
+          permissions: permList,
+          authTime,
+          staffDoc: doc
+        };
+      };
+
+      // Lookup exact UID doc in adminUsers/{uid} FIRST (1 read in the common path)
+      const adminUserRes = await readDocDetailedWithAdminOrToken('adminUsers', uid, token);
+      if (adminUserRes.status === 'quota_exceeded') {
+        console.warn('[AdminAuth] Staff lookup hit Firestore quota on adminUsers/{uid}:', { uid });
+        return {
+          authorized: false,
+          isSuperAdmin: false,
+          uid,
+          email,
+          name,
+          role: '',
+          permissions: [],
+          authTime,
+          authFailureReason: 'FIRESTORE_QUOTA_EXCEEDED'
         };
       }
 
-      const sawQuota =
-        adminUserRes.status === 'quota_exceeded' || legacyAdminRes.status === 'quota_exceeded';
+      const adminUserDoc = adminUserRes.status === 'found' ? adminUserRes.data : null;
+      if (adminUserDoc && pickEmail(adminUserDoc) === email) {
+        return authorizeOrRejectDoc(adminUserDoc, 'adminUsers');
+      }
+
+      // Only fall back to exact UID lookup in admins/{uid} if adminUsers/{uid} did not authorize
+      const legacyAdminRes = await readDocDetailedWithAdminOrToken('admins', uid, token);
+      if (legacyAdminRes.status === 'quota_exceeded') {
+        console.warn('[AdminAuth] Staff lookup hit Firestore quota on admins/{uid}:', { uid });
+        return {
+          authorized: false,
+          isSuperAdmin: false,
+          uid,
+          email,
+          name,
+          role: '',
+          permissions: [],
+          authTime,
+          authFailureReason: 'FIRESTORE_QUOTA_EXCEEDED'
+        };
+      }
+
+      const legacyAdminDoc = legacyAdminRes.status === 'found' ? legacyAdminRes.data : null;
+      if (legacyAdminDoc && pickEmail(legacyAdminDoc) === email) {
+        return authorizeOrRejectDoc(legacyAdminDoc, 'admins');
+      }
+
       const sawLookupFailure =
         adminUserRes.status === 'error' ||
         legacyAdminRes.status === 'error' ||
@@ -639,25 +752,9 @@ async function verifyAdminBearerToken(req: any): Promise<{
         adminsStatus: legacyAdminRes.status,
         adminUsersHttp: adminUserRes.httpStatus || null,
         adminsHttp: legacyAdminRes.httpStatus || null,
-        uidQueryUsed,
-        emailMatches,
-        sawQuota,
         sawLookupFailure
       });
 
-      if (sawQuota) {
-        return {
-          authorized: false,
-          isSuperAdmin: false,
-          uid,
-          email,
-          name,
-          role: '',
-          permissions: [],
-          authTime,
-          authFailureReason: 'FIRESTORE_QUOTA_EXCEEDED'
-        };
-      }
       if (sawLookupFailure) {
         return {
           authorized: false,
@@ -671,6 +768,13 @@ async function verifyAdminBearerToken(req: any): Promise<{
           authFailureReason: 'STAFF_LOOKUP_FAILED'
         };
       }
+
+      // Only cache genuine not_found / non-matching docs (never cache errors or quota exhaustion)
+      setCachedStaffVerification(uid, {
+        status: 'not_found',
+        email,
+        expiresAtMs: Date.now() + STAFF_CACHE_NOT_FOUND_TTL_MS
+      });
     } catch (staffErr) {
       console.warn(
         '[AdminAuth] Staff directory lookup exception:',
@@ -877,9 +981,11 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
   async function resolveAdminTwoStepCandidates(
     uid: string,
     isSuperAdmin: boolean,
-    bearerToken?: string
+    bearerToken?: string,
+    prefetchedAdminDoc?: Record<string, any> | null
   ): Promise<{ candidates: string[]; setupRequired: boolean }> {
     const candidates: string[] = [];
+    let quotaHit = false;
 
     // 1. Environment-managed secrets (primary + previous for zero-downtime secret rotation)
     const envSecrets = getEnvTwoStepSecrets();
@@ -889,11 +995,18 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
 
     // 2. Per-admin hashed secret (server cache or Firestore adminSecuritySecrets/{uid})
     let staffHash = getCachedStaffTwoStepHash(uid);
-    if (!staffHash) {
-      const staffSecretDoc = await readDocWithAdminOrToken('adminSecuritySecrets', uid, bearerToken).catch(() => null);
-      if (staffSecretDoc?.codeHash && String(staffSecretDoc.codeHash).startsWith('scrypt:')) {
-        staffHash = String(staffSecretDoc.codeHash);
+    if (!staffHash && !isTwoStepSecretMissingCached(uid)) {
+      const staffSecretRes = await readDocDetailedWithAdminOrToken('adminSecuritySecrets', uid, bearerToken).catch(
+        () => ({ status: 'error' as const, data: null })
+      );
+      if (staffSecretRes.status === 'found' && staffSecretRes.data?.codeHash && String(staffSecretRes.data.codeHash).startsWith('scrypt:')) {
+        staffHash = String(staffSecretRes.data.codeHash);
         setCachedStaffTwoStepHash(uid, staffHash);
+        missingTwoStepSecretCache.delete(uid);
+      } else if (staffSecretRes.status === 'not_found') {
+        setTwoStepSecretMissingCached(uid);
+      } else if (staffSecretRes.status === 'quota_exceeded') {
+        quotaHit = true;
       }
     }
     if (staffHash) {
@@ -901,13 +1014,20 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
     }
 
     // 3. Global hashed secret (for Super Admins or staff without an individual hash)
-    if (isSuperAdmin || !staffHash) {
+    if (!quotaHit && (isSuperAdmin || !staffHash)) {
       let globalHash = getCachedGlobalTwoStepHash();
-      if (!globalHash) {
-        const globalSecretDoc = await readDocWithAdminOrToken('adminSecuritySecrets', 'global', bearerToken).catch(() => null);
-        if (globalSecretDoc?.codeHash && String(globalSecretDoc.codeHash).startsWith('scrypt:')) {
-          globalHash = String(globalSecretDoc.codeHash);
+      if (!globalHash && !isTwoStepSecretMissingCached('global')) {
+        const globalSecretRes = await readDocDetailedWithAdminOrToken('adminSecuritySecrets', 'global', bearerToken).catch(
+          () => ({ status: 'error' as const, data: null })
+        );
+        if (globalSecretRes.status === 'found' && globalSecretRes.data?.codeHash && String(globalSecretRes.data.codeHash).startsWith('scrypt:')) {
+          globalHash = String(globalSecretRes.data.codeHash);
           setCachedGlobalTwoStepHash(globalHash);
+          missingTwoStepSecretCache.delete('global');
+        } else if (globalSecretRes.status === 'not_found') {
+          setTwoStepSecretMissingCached('global');
+        } else if (globalSecretRes.status === 'quota_exceeded') {
+          quotaHit = true;
         }
       }
       if (globalHash) {
@@ -915,16 +1035,32 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
       }
     }
 
-    // 4. Legacy hashed field in adminUsers/{uid} or admins/{uid} (only scrypt hashes; never hardcoded fallbacks)
+    // 4. Legacy hashed field in adminUsers/{uid} or admins/{uid} (reuse prefetched doc to avoid duplicate reads)
     if (!staffHash) {
-      const [adminUserDoc, legacyAdminDoc] = await Promise.all([
-        readDocWithAdminOrToken('adminUsers', uid, bearerToken).catch(() => null),
-        readDocWithAdminOrToken('admins', uid, bearerToken).catch(() => null)
-      ]);
-      const docHash = String(adminUserDoc?.twoStepCodeHash || legacyAdminDoc?.twoStepCodeHash || '').trim();
-      if (docHash.startsWith('scrypt:')) {
-        candidates.push(docHash);
-        setCachedStaffTwoStepHash(uid, docHash);
+      if (prefetchedAdminDoc !== undefined) {
+        const docHash = String(prefetchedAdminDoc?.twoStepCodeHash || '').trim();
+        if (docHash.startsWith('scrypt:')) {
+          candidates.push(docHash);
+          setCachedStaffTwoStepHash(uid, docHash);
+        }
+      } else if (!quotaHit) {
+        const adminUserRes = await readDocDetailedWithAdminOrToken('adminUsers', uid, bearerToken).catch(
+          () => ({ status: 'error' as const, data: null })
+        );
+        let docHash =
+          adminUserRes.status === 'found' ? String(adminUserRes.data?.twoStepCodeHash || '').trim() : '';
+        if (!docHash && adminUserRes.status !== 'quota_exceeded') {
+          const legacyAdminRes = await readDocDetailedWithAdminOrToken('admins', uid, bearerToken).catch(
+            () => ({ status: 'error' as const, data: null })
+          );
+          if (legacyAdminRes.status === 'found') {
+            docHash = String(legacyAdminRes.data?.twoStepCodeHash || '').trim();
+          }
+        }
+        if (docHash.startsWith('scrypt:')) {
+          candidates.push(docHash);
+          setCachedStaffTwoStepHash(uid, docHash);
+        }
       }
     }
 
@@ -1760,6 +1896,9 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
         const isTokenProblem =
           verification.authFailureReason === 'TOKEN_INVALID' ||
           verification.authFailureReason === 'MISSING_TOKEN';
+        const isBackendUnavailable =
+          verification.authFailureReason === 'FIRESTORE_QUOTA_EXCEEDED' ||
+          verification.authFailureReason === 'STAFF_LOOKUP_FAILED';
         recordServerSecurityAudit({
           adminUid: verification.uid || 'anonymous',
           adminEmail: verification.email || '',
@@ -1769,8 +1908,12 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
           req,
           detail: isTokenProblem
             ? `Token verification failed (${verification.authFailureReason}).`
-            : `Unauthorized Google account attempted admin login (${verification.authFailureReason || 'NOT_ALLOWLISTED'}).`,
-          persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken)
+            : isBackendUnavailable
+              ? `Staff verification temporarily unavailable (${verification.authFailureReason}).`
+              : `Unauthorized Google account attempted admin login (${verification.authFailureReason || 'NOT_ALLOWLISTED'}).`,
+          ...(isBackendUnavailable
+            ? {}
+            : { persistFn: (ev) => persistSecurityAuditToFirestore(ev, bearerToken) })
         });
         if (isTokenProblem) {
           return res.status(401).json({
@@ -1784,7 +1927,7 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
             authorized: false,
             errorCode: 'FIRESTORE_QUOTA_EXCEEDED',
             message:
-              'Firestore daily quota has been exceeded, so your staff account cannot be verified right now. Please try again after quota reset or upgrade the Firebase plan.'
+              'Staff login is temporarily unavailable because the Firestore daily quota has been reached. Please try again later.'
           });
         }
         if (verification.authFailureReason === 'STAFF_LOOKUP_FAILED') {
@@ -1810,10 +1953,12 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
 
       const { token } = extractTwoStepSessionToken(req);
       const twoStepCheck = verifyAdminTwoStepToken(token, verification.uid);
+      const lockout = getServerLockoutStatus(verification.uid, getClientIp(req));
       const { setupRequired } = await resolveAdminTwoStepCandidates(
         verification.uid,
         verification.isSuperAdmin,
-        bearerToken
+        bearerToken,
+        verification.isSuperAdmin ? undefined : (verification.staffDoc ?? null)
       );
 
       recordServerSecurityAudit({
@@ -1838,6 +1983,9 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
         permissions: verification.permissions,
         twoStepVerified: twoStepCheck.valid,
         twoStepSetupRequired: setupRequired,
+        twoStepLocked: lockout.locked,
+        twoStepFailedAttempts: lockout.failedAttempts,
+        twoStepRemainingSeconds: lockout.remainingSeconds,
         ...(twoStepCheck.valid
           ? {
               sessionToken: token,
@@ -1876,7 +2024,8 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
       const { setupRequired } = await resolveAdminTwoStepCandidates(
         verification.uid,
         verification.isSuperAdmin,
-        bearerToken
+        bearerToken,
+        verification.isSuperAdmin ? undefined : (verification.staffDoc ?? null)
       );
       const { token } = extractTwoStepSessionToken(req);
       const sessionCheck = verifyAdminTwoStepToken(token, verification.uid);
@@ -1969,6 +2118,7 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
         ]);
       }
       setCachedGlobalTwoStepHash(codeHash);
+      missingTwoStepSecretCache.delete('global');
 
       const ip = getClientIp(req);
       clearLockoutState(verification.uid, ip);
@@ -2045,7 +2195,8 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
       const { candidates, setupRequired } = await resolveAdminTwoStepCandidates(
         verification.uid,
         verification.isSuperAdmin,
-        bearerToken
+        bearerToken,
+        verification.isSuperAdmin ? undefined : (verification.staffDoc ?? null)
       );
 
       if (setupRequired) {
@@ -2201,6 +2352,7 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
         ]);
       }
       setCachedGlobalTwoStepHash(newHash);
+      missingTwoStepSecretCache.delete('global');
 
       recordServerSecurityAudit({
         adminUid: verification.uid,
@@ -2338,6 +2490,8 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
         ]);
       }
       setCachedStaffTwoStepHash(targetUid, codeHash);
+      missingTwoStepSecretCache.delete(targetUid);
+      staffVerificationCache.delete(targetUid);
 
       recordServerSecurityAudit({
         adminUid: verification.uid,

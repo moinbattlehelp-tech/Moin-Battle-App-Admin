@@ -6,7 +6,7 @@ import {
   onAuthStateChanged
 } from 'firebase/auth';
 import { auth, googleProvider } from '../firebase/config';
-import { getAdminProfile, bootstrapSuperAdmin } from '../services/adminService';
+import { bootstrapSuperAdmin } from '../services/adminService';
 import {
   ADMIN_2SV_EXPIRED_EVENT,
   buildAdminApiHeaders,
@@ -311,6 +311,9 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         name?: string;
         twoStepVerified?: boolean;
         twoStepSetupRequired?: boolean;
+        twoStepLocked?: boolean;
+        twoStepFailedAttempts?: number;
+        twoStepRemainingSeconds?: number;
         sessionToken?: string;
         csrfToken?: string;
         expiresAt?: number;
@@ -356,69 +359,53 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         console.warn('[Security] Server session verification notice:', serverErr);
       }
 
-      // 3. Only read/sync Firestore admin profile after the server explicitly authorizes the session
+      // 3. Build authoritative profile from the server-verified response (avoids duplicate client Firestore reads)
       let profile: AdminUser | null = null;
       if (serverAuthResult?.authorized === true) {
-        try {
-          profile = await withTimeout(
-            getAdminProfile(firebaseUser.uid),
-            PROFILE_SYNC_TIMEOUT_MS,
-            'Firestore admin profile lookup'
-          );
-        } catch (readErr) {
-          console.warn('[Security] Non-fatal warning reading admin profile:', readErr);
-        }
-
         if (isDesignatedSuperAdmin && authorizedEntry) {
+          profile = {
+            uid: authorizedEntry.uid,
+            email: authorizedEntry.email,
+            name: serverAuthResult.name || firebaseUser.displayName || authorizedEntry.label,
+            role: 'super_admin',
+            active: true,
+            permissions: Array.isArray(serverAuthResult.permissions) ? serverAuthResult.permissions : ['all'],
+            createdAt: new Date().toISOString()
+          };
           try {
             const synced = await withTimeout(
               bootstrapSuperAdmin({
                 uid: authorizedEntry.uid,
                 email: authorizedEntry.email,
-                displayName: firebaseUser.displayName || profile?.name || authorizedEntry.label,
+                displayName: firebaseUser.displayName || profile.name || authorizedEntry.label,
                 adminTier: authorizedEntry.tier
               }),
               PROFILE_SYNC_TIMEOUT_MS,
               'Firestore admin profile sync'
             );
             profile = {
-              ...(profile || {}),
-              ...synced
+              ...profile,
+              ...synced,
+              role: 'super_admin',
+              active: true
             };
           } catch (bootErr) {
             console.warn('[Security] Non-fatal warning provisioning allowlisted super admin:', bootErr);
-          }
-        }
-
-        if (isDesignatedSuperAdmin && authorizedEntry) {
-          if (!profile || (serverAuthResult.isSuperAdmin && profile.active === false)) {
-            profile = {
-              uid: authorizedEntry.uid,
-              email: authorizedEntry.email,
-              name: serverAuthResult.name || firebaseUser.displayName || profile?.name || authorizedEntry.label,
-              role: 'super_admin',
-              active: true,
-              permissions: Array.isArray(serverAuthResult.permissions) ? serverAuthResult.permissions : ['all'],
-              createdAt: profile?.createdAt || new Date().toISOString()
-            };
           }
         } else {
           // Provisioned staff profile: strictly enforce server-verified role & permissions (never escalate to super_admin)
           const serverRole = serverAuthResult.role === 'admin' ? 'admin' : 'staff';
           const serverPermissions = Array.isArray(serverAuthResult.permissions)
             ? serverAuthResult.permissions
-            : Array.isArray(profile?.permissions)
-              ? profile.permissions
-              : [];
+            : [];
           profile = {
-            ...(profile || {}),
             uid: firebaseUser.uid,
-            email: (firebaseUser.email || profile?.email || '').toLowerCase(),
-            name: serverAuthResult.name || profile?.name || firebaseUser.displayName || 'Staff Member',
+            email: (firebaseUser.email || '').toLowerCase(),
+            name: serverAuthResult.name || firebaseUser.displayName || 'Staff Member',
             role: serverRole as AdminRole,
-            active: profile ? profile.active !== false : true,
+            active: true,
             permissions: serverPermissions,
-            createdAt: profile?.createdAt || new Date().toISOString()
+            createdAt: new Date().toISOString()
           };
         }
       }
@@ -443,6 +430,23 @@ export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           });
           setTwoStepSetupRequired(Boolean(serverAuthResult.twoStepSetupRequired));
           setIsTwoStepVerified(true);
+        } else if (
+          typeof serverAuthResult?.twoStepFailedAttempts === 'number' &&
+          typeof serverAuthResult?.twoStepRemainingSeconds === 'number'
+        ) {
+          // Apply server-provided lockout state directly without firing a redundant /api/admin/two-step/status call
+          setTwoStepSetupRequired(Boolean(serverAuthResult.twoStepSetupRequired));
+          setTwoStepFailedAttempts(Number(serverAuthResult.twoStepFailedAttempts || 0));
+          const remSec = Number(serverAuthResult.twoStepRemainingSeconds || 0);
+          if (remSec > 0) {
+            setTwoStepLockoutUntil(Date.now() + remSec * 1000);
+            setTwoStepRemainingSeconds(remSec);
+          } else {
+            setTwoStepLockoutUntil(0);
+            setTwoStepRemainingSeconds(0);
+          }
+          clearInMemoryAdminSession();
+          setIsTwoStepVerified(false);
         } else {
           setTwoStepSetupRequired(Boolean(serverAuthResult?.twoStepSetupRequired));
           await syncServerTwoStepStatus(firebaseUser, idToken);
